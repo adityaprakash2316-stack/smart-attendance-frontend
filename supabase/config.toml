@@ -1,0 +1,7 @@
+project_id = "vlfldbxthzbzzsklwvjx"
+
+[functions.verify-attendance]
+verify_jwt = false
+
+[functions.attendance-analytics]
+verify_jwt = false
