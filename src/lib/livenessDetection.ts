@@ -1,4 +1,4 @@
-import * as faceapi from "face-api.js";
+import * as faceapi from "@vladmandic/face-api";
 
 export type LivenessChallenge = "blink" | "turn_left" | "turn_right" | "nod";
 
@@ -34,22 +34,34 @@ export async function runLivenessCheck(
   challenge: LivenessChallenge,
   onProgress?: (msg: string) => void
 ): Promise<LivenessResult> {
-  const SAMPLE_MS    = 100;
-  const TIMEOUT_MS   = 8000;
-  const EAR_BLINK    = 0.21;
-  const YAW_THRESH   = 0.25; // head turn threshold (normalised)
-  const PITCH_THRESH = 0.15; // nod threshold
+  const SAMPLE_MS  = 100;
+  const TIMEOUT_MS = 20000; // ← was 8000 — 20s gives plenty of time
+
+  // ── Blink: raised from 0.21 → 0.25 (more lenient for low-res webcams) ──
+  const EAR_BLINK = 0.25;
+
+  // ── Head turn: unchanged ──
+  const YAW_THRESH = 0.25;
+
+  // ── Nod: absolute Y pixel delta instead of broken ratio ──
+  const NOD_PIXEL_THRESH = 8; // pixels of nose movement up/down
 
   return new Promise((resolve) => {
-    let blinkCount        = 0;
-    let eyeWasOpen        = true;
-    let turnDetected      = false;
-    let nodUp             = false;
-    let nodDown           = false;
-    let elapsed           = 0;
+    let blinkCount   = 0;
+    let eyeWasOpen   = true;
+    let turnDetected = false;
+    let nodUp        = false;
+    let nodDown      = false;
+    let elapsed      = 0;
+
+    // For nod: track nose Y baseline
+    let noseTipYBaseline: number | null = null;
+    let nodDownTriggered = false;
 
     const interval = setInterval(async () => {
       elapsed += SAMPLE_MS;
+
+      const remaining = Math.ceil((TIMEOUT_MS - elapsed) / 1000);
       if (elapsed >= TIMEOUT_MS) {
         clearInterval(interval);
         resolve({ passed: false, reason: "Time limit exceeded. Please try again." });
@@ -58,17 +70,21 @@ export async function runLivenessCheck(
 
       try {
         const detection = await faceapi
-          .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+          .detectSingleFace(video, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.1 }))
           .withFaceLandmarks();
 
-        if (!detection) { onProgress?.("No face detected — centre your face"); return; }
+        if (!detection) {
+          onProgress?.(`No face detected — centre your face (${remaining}s)`);
+          return;
+        }
 
-        const lm        = detection.landmarks;
-        const leftEye   = lm.getLeftEye();
-        const rightEye  = lm.getRightEye();
-        const nose      = lm.getNose();
-        const jaw       = lm.getJawOutline();
+        const lm       = detection.landmarks;
+        const leftEye  = lm.getLeftEye();
+        const rightEye = lm.getRightEye();
+        const nose     = lm.getNose();
+        const jaw      = lm.getJawOutline();
 
+        // ── BLINK ────────────────────────────────────────────────────────
         if (challenge === "blink") {
           const ear = (getEAR(leftEye) + getEAR(rightEye)) / 2;
           if (ear < EAR_BLINK && eyeWasOpen) {
@@ -78,39 +94,68 @@ export async function runLivenessCheck(
           } else if (ear >= EAR_BLINK) {
             eyeWasOpen = true;
           }
+          if (blinkCount < 2) {
+            onProgress?.(`Blink ${blinkCount}/2 — keep blinking (${remaining}s)`);
+          }
           if (blinkCount >= 2) {
             clearInterval(interval);
             resolve({ passed: true });
           }
         }
 
+        // ── HEAD TURN ────────────────────────────────────────────────────
         if (challenge === "turn_left" || challenge === "turn_right") {
-          // Estimate yaw from nose tip vs jaw centre
-          const jawCentreX  = (jaw[0].x + jaw[jaw.length - 1].x) / 2;
-          const noseTipX    = nose[3].x;
-          const faceWidth   = jaw[jaw.length - 1].x - jaw[0].x;
-          const normYaw     = (noseTipX - jawCentreX) / (faceWidth || 1);
+          const jawCentreX = (jaw[0].x + jaw[jaw.length - 1].x) / 2;
+          const noseTipX   = nose[3].x;
+          const faceWidth  = jaw[jaw.length - 1].x - jaw[0].x;
+          const normYaw    = (noseTipX - jawCentreX) / (faceWidth || 1);
 
           if (challenge === "turn_left"  && normYaw < -YAW_THRESH) turnDetected = true;
           if (challenge === "turn_right" && normYaw >  YAW_THRESH) turnDetected = true;
 
-          onProgress?.(turnDetected ? "Head turn detected ✓" : "Keep turning…");
+          onProgress?.(
+            turnDetected
+              ? "Head turn detected ✓"
+              : `Keep turning… (${remaining}s)`
+          );
           if (turnDetected) { clearInterval(interval); resolve({ passed: true }); }
         }
 
+        // ── NOD — fixed: use absolute pixel delta, not broken ratio ─────
         if (challenge === "nod") {
-          const noseTipY  = nose[3].y;
-          const jawTopY   = jaw[0].y;
-          const faceH     = Math.abs(noseTipY - jawTopY);
-          const normPitch = (noseTipY - jawTopY) / (faceH || 1);
+          const noseTipY = nose[3].y;
 
-          if (normPitch > 1 + PITCH_THRESH) nodDown = true;
-          if (nodDown && normPitch < 1 - PITCH_THRESH) nodUp = true;
+          // Establish baseline on first detected frame
+          if (noseTipYBaseline === null) {
+            noseTipYBaseline = noseTipY;
+          }
 
-          onProgress?.(nodUp ? "Nod detected ✓" : "Keep nodding…");
-          if (nodUp) { clearInterval(interval); resolve({ passed: true }); }
+          const delta = noseTipY - noseTipYBaseline;
+
+          // Nod down = nose moves DOWN (Y increases in image coords)
+          if (!nodDownTriggered && delta > NOD_PIXEL_THRESH) {
+            nodDownTriggered = true;
+            onProgress?.("Nod down detected — now come back up ✓");
+          }
+
+          // Nod up = nose returns UP (Y back near baseline or above)
+          if (nodDownTriggered && delta < NOD_PIXEL_THRESH / 2) {
+            nodUp = true;
+          }
+
+          if (!nodDownTriggered) {
+            onProgress?.(`Nod your head down… (${remaining}s)`);
+          } else if (!nodUp) {
+            onProgress?.(`Now back up… (${remaining}s)`);
+          }
+
+          if (nodUp) {
+            clearInterval(interval);
+            resolve({ passed: true });
+          }
         }
-      } catch { /* frame error, skip */ }
+
+      } catch { /* frame error — skip this sample */ }
     }, SAMPLE_MS);
   });
 }

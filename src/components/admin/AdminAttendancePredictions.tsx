@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { TrendingUp, TrendingDown, Minus, AlertTriangle, RefreshCw } from "lucide-react";
-import { getApiBase } from "@/lib/api";
+import { apiFetch } from "@/lib/api";
 import { toast } from "sonner";
 
 interface Prediction {
@@ -19,16 +19,11 @@ export default function AdminAttendancePredictions() {
   const [predictions, setPredictions] = useState<Prediction[]>([]);
   const [loading, setLoading]         = useState(true);
   const [filter, setFilter]           = useState<"ALL" | "CRITICAL" | "AT_RISK" | "ON_TRACK">("ALL");
-  const token = localStorage.getItem("token");
 
   const fetchPredictions = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${getApiBase()}/attendance/predictions`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) throw new Error("Failed");
-      const data = await res.json();
+      const data = await apiFetch("/attendance/predictions");
       setPredictions(Array.isArray(data) ? data : []);
     } catch {
       toast.error("Failed to load predictions");
@@ -48,19 +43,19 @@ export default function AdminAttendancePredictions() {
       bg:    "bg-red-50 border-red-200",
       badge: "bg-red-100 text-red-700",
       bar:   "bg-red-400",
-      count: "text-red-700",         // ← explicit dark count colour
+      count: "text-red-700",
     },
     AT_RISK: {
       bg:    "bg-amber-50 border-amber-200",
       badge: "bg-amber-100 text-amber-700",
       bar:   "bg-amber-400",
-      count: "text-amber-700",       // ← explicit dark count colour
+      count: "text-amber-700",
     },
     ON_TRACK: {
       bg:    "bg-emerald-50 border-emerald-200",
       badge: "bg-emerald-100 text-emerald-700",
       bar:   "bg-emerald-500",
-      count: "text-emerald-700",     // ← explicit dark count colour
+      count: "text-emerald-700",
     },
   }[level] || { bg: "", badge: "", bar: "", count: "text-gray-800" });
 
@@ -89,7 +84,6 @@ export default function AdminAttendancePredictions() {
           return (
             <button key={level} onClick={() => setFilter(prev => prev === level ? "ALL" : level)}
               className={`${s.bg} border rounded-xl p-4 text-center transition-all ${filter === level ? "ring-2 ring-offset-1 ring-purple-400" : ""}`}>
-              {/* count now has an explicit contrasting colour instead of inheriting */}
               <p className={`text-3xl font-black ${s.count}`}>{count}</p>
               <p className="text-xs text-gray-500 mt-1">{level.replace("_", " ")}</p>
             </button>
@@ -154,7 +148,6 @@ export default function AdminAttendancePredictions() {
                   <div className="h-2 bg-white/60 rounded-full overflow-hidden relative">
                     <div className={`h-full rounded-full transition-all ${s.bar}`}
                       style={{ width: `${Math.min(p.predictedPct, 100)}%` }} />
-                    {/* 75% marker */}
                     <div className="absolute top-0 bottom-0 w-px bg-gray-400/50" style={{ left: "75%" }} />
                   </div>
                 </div>

@@ -33,6 +33,7 @@ export default function AIChatWidget({ context, role, userName }: Props) {
 
   const sendMessage = async () => {
     if (!input.trim() || loading) return;
+
     const userMsg: Message = { role: "user", content: input.trim() };
     setMessages(prev => [...prev, userMsg]);
     setInput("");
@@ -55,11 +56,8 @@ Rules:
 
       const token = localStorage.getItem("token");
 
-      // Groq uses the OpenAI-compatible format:
-      // { model, messages: [{role, content}] }
-      // System prompt goes as the first message with role "system"
       const groqMessages = [
-        { role: "system",    content: systemPrompt },
+        { role: "system", content: systemPrompt },
         ...[...messages, userMsg].map(m => ({ role: m.role, content: m.content })),
       ];
 
@@ -70,17 +68,25 @@ Rules:
           "Authorization": `Bearer ${token}`,
         },
         body: JSON.stringify({
-          model:      "llama-3.1-8b-instant",   // free Groq model — fast & capable
+          model:      "llama-3.3-70b-versatile",   // Best model from your backend
           max_tokens: 1000,
           messages:   groqMessages,
         }),
       });
 
-      const data  = await response.json();
-      // Groq response: data.choices[0].message.content
-      const reply = data.choices?.[0]?.message?.content || "Sorry, I couldn't get a response.";
+      if (!response.ok) {
+        throw new Error(`Server responded with status: ${response.status}`);
+      }
+
+      const data = await response.json();
+      
+      // Groq response format: { choices: [{ message: { content: "..." } }] }
+      const reply = data.choices?.[0]?.message?.content 
+                 || "Sorry, I couldn't get a response.";
+
       setMessages(prev => [...prev, { role: "assistant", content: reply }]);
-    } catch {
+    } catch (error) {
+      console.error("Chat error:", error);
       setMessages(prev => [...prev, {
         role: "assistant",
         content: "Sorry, I'm having trouble connecting. Please try again.",

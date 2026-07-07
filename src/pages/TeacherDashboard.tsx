@@ -1,4 +1,3 @@
-// src/pages/TeacherDashboard.tsx
 import { useState, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -6,7 +5,7 @@ import {
   Download, RefreshCw, MessageSquare, QrCode,
   Clock, MapPin, Wifi, Zap, Activity, TrendingUp,
   CheckCircle2, BookOpen, BarChart3, Eye, Layers,
-  Target, Award, Flame, Bell, Calendar,
+  Target, Award, Flame, Bell, Calendar, KeyRound, User,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -20,9 +19,13 @@ import SessionSummaryCard from "@/components/SessionSummaryCard";
 import TimetablePanel from "@/components/TimetablePanel";
 import AttendanceFilterPanel from "@/components/AttendanceFilterPanel";
 import SecuritySettingsPanel from "@/components/ui/SecuritySettingsPanel";
+import AIIntelligencePanel from "@/components/ai/AIIntelligencePanel";
+import TeacherProfilePanel from "@/components/TeacherProfilePanel";
+import VerifyPresenceButton from "@/components/VerifyPresenceButton";  // ← NEW
 import {
   createSession, endSession, getSessionsByTeacher,
   getAttendanceBySession, getSpoofAlerts, exportAttendanceExcel, getApiBase,
+  apiFetch,
 } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
 import { downloadBlob } from "@/lib/utils";
@@ -32,21 +35,32 @@ import {
   Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend,
 } from "recharts";
 
-type ActiveTab = "session" | "attendance" | "analytics" | "alerts" | "messages" | "qr" | "timetable" | "security";
+type ActiveTab = "session" | "attendance" | "analytics" | "ai" | "alerts" | "messages" | "qr" | "timetable" | "security" | "profile";
 
 interface ActiveSession {
   id: number; subject: string; classroom: string; batch: string;
   radiusMeters: number; wifiLocked: boolean; wifiName: string;
   active: boolean; startTime: string;
+  attendanceCount?: number;
 }
+
 interface AttendanceRecord {
   id: number; studentName: string; trustScore: number;
   finalStatus: string; wifiPeers: number; meshPeers: number;
   onWifi: boolean; verified: boolean;
 }
+
 interface SpoofAlert {
   id: number; studentName: string; trustScore: number;
   reason: string; date: string; subject: string;
+}
+
+interface PastSessionWithStats extends ActiveSession {
+  presentCount: number;
+  totalCount:   number;
+  flaggedCount: number;
+  pct:          number;
+  loadingStats: boolean;
 }
 
 // ── Custom components ──────────────────────────────────────────────────────────
@@ -74,9 +88,6 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
 
 const inputCls = "w-full border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent bg-gray-50 hover:bg-white transition-colors";
 
-// ── Helper: resolve the teacherId to use for timetable/session API calls ───────
-// Priority: teacher_code > teacherCode > id (numeric fallback)
-// This must match whatever is stored in timetable.teacher_id in the DB.
 function resolveTeacherId(profile: any, storedTeacher: any): string {
   return String(
     profile?.teacherCode     ??
@@ -89,29 +100,38 @@ function resolveTeacherId(profile: any, storedTeacher: any): string {
   );
 }
 
+function deriveStats(records: any[]) {
+  const presentCount = records.filter(r =>
+    ["FINAL_PRESENT", "TEMP_PRESENT", "PRESENT"].includes(r.finalStatus)
+  ).length;
+  const flaggedCount = records.filter(r => r.finalStatus === "FLAGGED").length;
+  const totalCount   = records.length;
+  const pct          = totalCount > 0 ? Math.round((presentCount / totalCount) * 100) : 0;
+  return { presentCount, flaggedCount, totalCount, pct };
+}
+
 export default function TeacherDashboard() {
   const { profile } = useAuth();
   const storedTeacher = JSON.parse(localStorage.getItem("teacher") || "{}");
   const token = localStorage.getItem("token");
 
-  // ── FIX: use teacher_code (e.g. "T101") not numeric id (e.g. "1") ──────────
-  // teacher_code is what gets stored in timetable.teacher_id and session.teacher_id
   const teacherId   = resolveTeacherId(profile, storedTeacher);
   const teacherName = String(profile?.name ?? storedTeacher?.name ?? "Teacher");
 
-  // Debug log — remove after confirming timetable loads correctly
-  console.debug("[TeacherDashboard] resolved teacherId =", teacherId, { profile, storedTeacher });
-
-  const authHeaders: Record<string, string> = token
-    ? { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" }
-    : { "Content-Type": "application/json" };
+  const [passwordChanged, setPasswordChanged] = useState<boolean>(
+    localStorage.getItem("passwordChanged") === "true"
+  );
 
   const [activeTab,     setActiveTab]     = useState<ActiveTab>("session");
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
   const [attendance,    setAttendance]    = useState<AttendanceRecord[]>([]);
+  const [allAttendance, setAllAttendance] = useState<AttendanceRecord[]>([]);
   const [spoofAlerts,   setSpoofAlerts]   = useState<SpoofAlert[]>([]);
-  const [pastSessions,  setPastSessions]  = useState<ActiveSession[]>([]);
-  const [sessionTimer,  setSessionTimer]  = useState(0);
+
+  const [pastSessions,        setPastSessions]        = useState<PastSessionWithStats[]>([]);
+  const [pastSessionsLoading, setPastSessionsLoading] = useState(false);
+
+  const [sessionTimer, setSessionTimer] = useState(0);
 
   const [subject,    setSubject]    = useState("");
   const [classroom,  setClassroom]  = useState("");
@@ -122,7 +142,45 @@ export default function TeacherDashboard() {
   const [creating,   setCreating]   = useState(false);
   const [ending,     setEnding]     = useState(false);
 
-  // Session elapsed timer
+  const [teacherLat, setTeacherLat] = useState<number | null>(null);
+  const [teacherLng, setTeacherLng] = useState<number | null>(null);
+  const [gpsLoading, setGpsLoading] = useState(false);
+  const [gpsError,   setGpsError]   = useState(false);
+
+  // ── GPS ───────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (activeSession) return;
+    if (!navigator.geolocation) { setGpsError(true); return; }
+
+    setGpsLoading(true);
+    setGpsError(false);
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setTeacherLat(pos.coords.latitude);
+        setTeacherLng(pos.coords.longitude);
+        setGpsLoading(false);
+      },
+      () => {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            setTeacherLat(pos.coords.latitude);
+            setTeacherLng(pos.coords.longitude);
+            setGpsLoading(false);
+          },
+          () => {
+            setGpsError(true);
+            setGpsLoading(false);
+            toast.warning("GPS unavailable — geofence accuracy will be reduced");
+          },
+          { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+        );
+      },
+      { enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 }
+    );
+  }, [activeSession]);
+
+  // ── Session timer ─────────────────────────────────────────────────────────
   useEffect(() => {
     if (!activeSession?.startTime) return;
     const tick = () => {
@@ -141,40 +199,77 @@ export default function TeacherDashboard() {
     return h > 0 ? `${h}h ${m}m` : `${m}m ${sec.toString().padStart(2, "0")}s`;
   };
 
+  // ── Fetchers ──────────────────────────────────────────────────────────────
   const fetchActiveSession = useCallback(async () => {
-  if (!teacherId) return;
-  try {
-    const res = await fetch(`${getApiBase()}/sessions/active`, { headers: authHeaders });
-    if (!res.ok) return;
-    const data = await res.json();
-    const arr = Array.isArray(data) ? data : [];
-    const mine = arr.find((s: any) =>
-      String(s.teacherId) === String(teacherId) ||
-      String(s.teacher_id) === String(teacherId)
-    );
-    setActiveSession(mine ?? null);
-  } catch { }
-}, [teacherId, token]);
+    if (!teacherId) return;
+    try {
+      const data = await apiFetch("/sessions/active");
+      const arr  = Array.isArray(data) ? data : [];
+      const mine = arr.find((s: any) =>
+        String(s.teacherId) === String(teacherId) ||
+        String(s.teacher_id) === String(teacherId)
+      );
+      setActiveSession(mine ?? null);
+    } catch { }
+  }, [teacherId]);
 
   const fetchPastSessions = useCallback(async () => {
     if (!teacherId) return;
+    setPastSessionsLoading(true);
     try {
-      const res = await fetch(`${getApiBase()}/sessions/teacher/${teacherId}`, { headers: authHeaders });
-      if (!res.ok) return;
-      const data = await res.json();
-      setPastSessions(Array.isArray(data) ? data.filter((s: any) => !s.active) : []);
-    } catch { }
-  }, [teacherId, token]);
+      const data = await apiFetch(`/sessions/teacher/${teacherId}`);
+      const sessions: ActiveSession[] = Array.isArray(data)
+        ? data.filter((s: any) => !s.active)
+        : [];
+
+      if (sessions.length === 0) {
+        setPastSessions([]);
+        setPastSessionsLoading(false);
+        return;
+      }
+
+      setPastSessions(sessions.map(s => ({
+        ...s, presentCount: 0, totalCount: 0, flaggedCount: 0, pct: 0, loadingStats: true,
+      })));
+
+      const statsResults = await Promise.allSettled(
+        sessions.map(async (s) => {
+          const records = await apiFetch(`/attendance/session/${s.id}`);
+          return { sessionId: s.id, stats: deriveStats(Array.isArray(records) ? records : []) };
+        })
+      );
+
+      const statsMap = new Map<number, ReturnType<typeof deriveStats>>();
+      statsResults.forEach(result => {
+        if (result.status === "fulfilled") statsMap.set(result.value.sessionId, result.value.stats);
+      });
+
+      setPastSessions(sessions.map(s => {
+        const stats = statsMap.get(s.id) ?? { presentCount: 0, totalCount: 0, flaggedCount: 0, pct: 0 };
+        return { ...s, ...stats, loadingStats: false };
+      }));
+    } catch (err) {
+      console.error("[fetchPastSessions] error:", err);
+      toast.error("Failed to load past sessions");
+    } finally {
+      setPastSessionsLoading(false);
+    }
+  }, [teacherId]);
 
   const fetchAttendance = useCallback(async () => {
     if (!activeSession) return;
     try {
-      const res = await fetch(`${getApiBase()}/attendance/session/${activeSession.id}`, { headers: authHeaders });
-      if (!res.ok) return;
-      const data = await res.json();
+      const data = await apiFetch(`/attendance/session/${activeSession.id}`);
       setAttendance(Array.isArray(data) ? data : []);
     } catch { }
-  }, [activeSession, token]);
+  }, [activeSession]);
+
+  const fetchAllAttendance = useCallback(async () => {
+    try {
+      const data = await apiFetch("/attendance");
+      setAllAttendance(Array.isArray(data) ? data : []);
+    } catch { }
+  }, []);
 
   const fetchSpoofAlerts = useCallback(async () => {
     try {
@@ -184,8 +279,16 @@ export default function TeacherDashboard() {
   }, []);
 
   useEffect(() => {
-    fetchActiveSession(); fetchPastSessions(); fetchSpoofAlerts();
+    fetchActiveSession();
+    fetchPastSessions();
+    fetchSpoofAlerts();
+    fetchAllAttendance();
   }, [teacherId]);
+
+  useEffect(() => {
+    const id = setInterval(fetchAllAttendance, 30_000);
+    return () => clearInterval(id);
+  }, [fetchAllAttendance]);
 
   useEffect(() => {
     if (!activeSession) return;
@@ -194,23 +297,43 @@ export default function TeacherDashboard() {
     return () => clearInterval(id);
   }, [activeSession]);
 
+  useEffect(() => {
+    if (attendance.length > 0) {
+      setAllAttendance(prev => {
+        const existingIds = new Set(prev.map(r => r.id));
+        const newRecords  = attendance.filter(r => !existingIds.has(r.id));
+        return newRecords.length > 0 ? [...prev, ...newRecords] : prev;
+      });
+    }
+  }, [attendance]);
+
+  // ── Session handlers ──────────────────────────────────────────────────────
   const handleCreateSession = async () => {
     if (!subject || !classroom || !batch) { toast.error("Fill all required fields"); return; }
+    if (gpsLoading) { toast.warning("Waiting for GPS to lock — please try again in a moment."); return; }
+    if (!teacherLat || !teacherLng) {
+      toast.error("GPS location is required to start a session. Please allow location access and refresh.");
+      return;
+    }
     setCreating(true);
     try {
       const created = await createSession({
         teacherId, subject, classroom,
-        batch: batch.toUpperCase().trim(),
+        batch:        batch.toUpperCase().trim(),
         radiusMeters: radius,
         wifiLocked,
-        wifiName: wifiLocked ? wifiName : "",
-        latitude: 0, longitude: 0,
+        wifiName:     wifiLocked ? wifiName : "",
+        latitude:     teacherLat,
+        longitude:    teacherLng,
       });
       setActiveSession(created);
       toast.success(`Session started — ${subject}`);
       setSubject(""); setClassroom(""); setBatch("");
-    } catch (e: any) { toast.error(e.message || "Failed to start session"); }
-    finally { setCreating(false); }
+    } catch (e: any) {
+      toast.error(e.message || "Failed to start session");
+    } finally {
+      setCreating(false);
+    }
   };
 
   const handleEndSession = async () => {
@@ -218,8 +341,10 @@ export default function TeacherDashboard() {
     setEnding(true);
     try {
       await endSession(activeSession.id);
-      setActiveSession(null); setAttendance([]);
-      fetchPastSessions();
+      setActiveSession(null);
+      setAttendance([]);
+      await fetchPastSessions();
+      fetchAllAttendance();
       toast.success("Session ended");
     } catch { toast.error("Failed to end session"); }
     finally { setEnding(false); }
@@ -248,29 +373,36 @@ export default function TeacherDashboard() {
   const avgTrust = total > 0 ? Math.round(attendance.reduce((s, a) => s + (a.trustScore || 0), 0) / total) : 0;
   const onWifi   = attendance.filter(a => a.onWifi).length;
 
+  const allPresent = allAttendance.filter(a => ["FINAL_PRESENT", "TEMP_PRESENT", "PRESENT"].includes(a.finalStatus)).length;
+  const allFlagged = allAttendance.filter(a => a.finalStatus === "FLAGGED").length;
+  const allAbsent  = allAttendance.filter(a => a.finalStatus === "ABSENT").length;
+  const allTotal   = allAttendance.length;
+
   const pieData = [
-    { name: "Present",  value: present },
-    { name: "Temp",     value: attendance.filter(a => a.finalStatus === "TEMP_PRESENT").length },
-    { name: "Flagged",  value: flagged },
-    { name: "Absent",   value: absent },
+    { name: "Present", value: allPresent },
+    { name: "Temp",    value: allAttendance.filter(a => a.finalStatus === "TEMP_PRESENT").length },
+    { name: "Flagged", value: allFlagged },
+    { name: "Absent",  value: allAbsent },
   ].filter(d => d.value > 0);
 
   const trustBuckets = [
-    { range: "90-100", count: attendance.filter(a => a.trustScore >= 90).length },
-    { range: "75-89",  count: attendance.filter(a => a.trustScore >= 75 && a.trustScore < 90).length },
-    { range: "50-74",  count: attendance.filter(a => a.trustScore >= 50 && a.trustScore < 75).length },
-    { range: "<50",    count: attendance.filter(a => a.trustScore < 50).length },
+    { range: "90-100", count: allAttendance.filter(a => a.trustScore >= 90).length },
+    { range: "75-89",  count: allAttendance.filter(a => a.trustScore >= 75 && a.trustScore < 90).length },
+    { range: "50-74",  count: allAttendance.filter(a => a.trustScore >= 50 && a.trustScore < 75).length },
+    { range: "<50",    count: allAttendance.filter(a => a.trustScore < 50 && a.trustScore > 0).length },
   ];
 
   const tabs = [
     { v: "session"    as const, icon: <Radio size={14} />,         label: "Session",    badge: activeSession ? "Live" : null },
     { v: "attendance" as const, icon: <Users size={14} />,         label: "Attendance", badge: total > 0 ? String(total) : null },
-    { v: "analytics"  as const, icon: <BarChart3 size={14} />,     label: "Analytics",  badge: null },
+    { v: "analytics"  as const, icon: <BarChart3 size={14} />,     label: "Analytics",  badge: allTotal > 0 ? String(allTotal) : null },
+    { v: "ai"         as const, icon: <Activity size={14} />,      label: "AI Intel",   badge: null },
     { v: "timetable"  as const, icon: <Calendar size={14} />,      label: "Timetable",  badge: null },
     { v: "alerts"     as const, icon: <AlertTriangle size={14} />, label: "Alerts",     badge: spoofAlerts.length > 0 ? String(spoofAlerts.length) : null },
     { v: "messages"   as const, icon: <MessageSquare size={14} />, label: "Messages",   badge: null },
     { v: "qr"         as const, icon: <QrCode size={14} />,        label: "QR Code",    badge: null },
-    { v: "security" as const, icon: <Shield size={14} />, label: "Security", badge: null },
+    { v: "security"   as const, icon: <Shield size={14} />,        label: "Security",   badge: null },
+    { v: "profile"    as const, icon: <User size={14} />,          label: "Profile",    badge: null },
   ];
 
   return (
@@ -278,6 +410,26 @@ export default function TeacherDashboard() {
       <DashboardHeader role="teacher" name={teacherName} />
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+
+        {/* ── Password Security Banner ── */}
+        {!passwordChanged && (
+          <div className="flex items-start gap-3 bg-yellow-50 border border-yellow-300 text-yellow-800 px-4 py-3 rounded-xl">
+            <KeyRound size={18} className="mt-0.5 shrink-0 text-yellow-600" />
+            <div>
+              <p className="text-sm font-semibold">Security Notice</p>
+              <p className="text-sm">
+                Your account is using the default password. Please change your password in{" "}
+                <button
+                  onClick={() => setActiveTab("profile")}
+                  className="underline font-semibold text-yellow-700 hover:text-yellow-900"
+                >
+                  Profile Settings
+                </button>
+                {" "}to secure your account.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* ── COMMAND HEADER ── */}
         <motion.div
@@ -453,10 +605,21 @@ export default function TeacherDashboard() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-4 bg-gray-50 border border-gray-200 rounded-xl px-5 py-4">
+                      {/* ── End Session + Verify Presence row ── */}
+                      <div className="flex items-center gap-3 bg-gray-50 border border-gray-200 rounded-xl px-5 py-4">
                         <div className="flex-1">
                           <LiveAttendanceCounter sessionId={String(activeSession.id)} isActive />
                         </div>
+                        {/* NEW: Verify Presence button */}
+                        <VerifyPresenceButton
+                          attendanceSessionId={activeSession.id}
+                          teacherId={Number(teacherId)}
+                          teacherName={teacherName}
+                          batch={activeSession.batch}
+                          subject={activeSession.subject}
+                          totalStudents={activeSession.attendanceCount ?? present}
+                          timeoutSeconds={60}
+                        />
                         <button
                           onClick={handleEndSession} disabled={ending}
                           className="flex items-center gap-2 bg-red-500 hover:bg-red-600 active:scale-95 text-white font-bold text-sm px-5 py-2.5 rounded-xl transition-all shadow-md"
@@ -544,12 +707,32 @@ export default function TeacherDashboard() {
                         </motion.div>
                       )}
 
+                      <div className={`flex items-center gap-2.5 text-xs px-4 py-3 rounded-xl border ${
+                        gpsLoading
+                          ? "bg-blue-50 border-blue-100 text-blue-700"
+                          : teacherLat
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                            : "bg-red-50 border-red-200 text-red-700"
+                      }`}>
+                        <MapPin size={13} className="flex-shrink-0" />
+                        {gpsLoading
+                          ? "📡 Getting your location for geofence…"
+                          : teacherLat
+                            ? `📍 GPS locked — ${teacherLat.toFixed(5)}, ${teacherLng?.toFixed(5)}`
+                            : "❌ GPS required — allow location access and refresh before starting a session"}
+                      </div>
+
                       <button
-                        onClick={handleCreateSession} disabled={creating}
-                        className="w-full py-3.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-sm rounded-xl transition-all shadow-lg hover:shadow-xl active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-60"
+                        onClick={handleCreateSession}
+                        disabled={creating || gpsLoading || !teacherLat}
+                        className="w-full py-3.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-sm rounded-xl transition-all shadow-lg hover:shadow-xl active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
                       >
                         {creating ? (
                           <><span className="animate-spin border-2 border-white border-t-transparent rounded-full w-4 h-4" /> Starting…</>
+                        ) : gpsLoading ? (
+                          <><span className="animate-spin border-2 border-white border-t-transparent rounded-full w-4 h-4" /> Waiting for GPS…</>
+                        ) : !teacherLat ? (
+                          <><MapPin size={16} /> GPS Required to Launch</>
                         ) : (
                           <><Zap size={16} /> Launch Session</>
                         )}
@@ -559,32 +742,120 @@ export default function TeacherDashboard() {
                 </div>
               </div>
 
+              {/* ── PAST SESSIONS ── */}
               <div className="lg:col-span-2">
                 <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 h-full">
                   <div className="flex items-center justify-between mb-4">
                     <h2 className="font-bold text-gray-800 flex items-center gap-2">
                       <Clock size={16} className="text-gray-400" /> Past Sessions
+                      {pastSessions.length > 0 && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 bg-gray-100 text-gray-500 rounded-full">
+                          {pastSessions.length}
+                        </span>
+                      )}
                     </h2>
-                    <button onClick={fetchPastSessions}
-                      className="text-xs text-gray-400 hover:text-blue-600 flex items-center gap-1 transition-colors">
-                      <RefreshCw size={12} /> Refresh
+                    <button
+                      onClick={fetchPastSessions}
+                      disabled={pastSessionsLoading}
+                      className="text-xs text-gray-400 hover:text-blue-600 flex items-center gap-1 transition-colors disabled:opacity-50"
+                    >
+                      <RefreshCw size={12} className={pastSessionsLoading ? "animate-spin" : ""} />
+                      {pastSessionsLoading ? "Loading…" : "Refresh"}
                     </button>
                   </div>
-                  {pastSessions.length === 0 ? (
+
+                  {pastSessionsLoading && pastSessions.length === 0 ? (
+                    <div className="space-y-3">
+                      {[1, 2, 3].map(i => (
+                        <div key={i} className="animate-pulse rounded-xl bg-gray-100 h-24" />
+                      ))}
+                    </div>
+                  ) : pastSessions.length === 0 ? (
                     <div className="text-center py-12 text-gray-300">
                       <Layers size={36} className="mx-auto mb-3 opacity-40" />
                       <p className="text-sm">No past sessions yet</p>
                     </div>
                   ) : (
-                    <div className="space-y-2.5 max-h-[480px] overflow-y-auto pr-1">
+                    <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
                       {pastSessions.slice(0, 12).map((s, i) => (
-                        <motion.div key={s.id}
-                          initial={{ opacity: 0, x: 8 }} animate={{ opacity: 1, x: 0 }}
-                          transition={{ delay: i * 0.04 }}>
-                          <SessionSummaryCard
-                            subject={s.subject} classroom={s.classroom}
-                            batch={s.batch} present={0} total={0}
-                            startTime={s.startTime} wifiLocked={s.wifiLocked} />
+                        <motion.div
+                          key={s.id}
+                          initial={{ opacity: 0, x: 8 }}
+                          animate={{ opacity: 1, x: 0 }}
+                          transition={{ delay: i * 0.04 }}
+                          className="rounded-xl border border-gray-100 bg-gray-50 hover:bg-white hover:shadow-sm transition-all p-4"
+                        >
+                          <div className="flex items-start justify-between gap-2 mb-2">
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-gray-800 truncate">{s.subject}</p>
+                              <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                                <span className="flex items-center gap-1 text-[10px] text-gray-400">
+                                  <MapPin size={9} /> {s.classroom}
+                                </span>
+                                <span className="flex items-center gap-1 text-[10px] text-gray-400">
+                                  <Users size={9} /> Batch {s.batch}
+                                </span>
+                                {s.startTime && (
+                                  <span className="flex items-center gap-1 text-[10px] text-gray-400">
+                                    <Clock size={9} />
+                                    {new Date(s.startTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                                  </span>
+                                )}
+                                {s.wifiLocked && (
+                                  <span className="flex items-center gap-1 text-[10px] text-blue-500 bg-blue-50 px-1.5 py-0.5 rounded-full">
+                                    <Wifi size={8} /> WiFi
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className={`flex-shrink-0 text-xs font-black px-2.5 py-1 rounded-full ${
+                              s.loadingStats
+                                ? "bg-gray-100 text-gray-400"
+                                : s.pct >= 75
+                                  ? "bg-emerald-100 text-emerald-700"
+                                  : s.pct > 0
+                                    ? "bg-amber-100 text-amber-700"
+                                    : "bg-gray-100 text-gray-500"
+                            }`}>
+                              {s.loadingStats ? "…%" : `${s.pct}%`}
+                            </div>
+                          </div>
+
+                          {s.loadingStats ? (
+                            <div className="animate-pulse h-4 bg-gray-200 rounded-full w-3/4" />
+                          ) : (
+                            <>
+                              <div className="flex items-center gap-3 text-[10px] mb-1.5">
+                                <span className="flex items-center gap-1 text-emerald-600 font-semibold">
+                                  <CheckCircle2 size={9} /> {s.presentCount} present
+                                </span>
+                                {s.flaggedCount > 0 && (
+                                  <span className="flex items-center gap-1 text-amber-600 font-semibold">
+                                    <AlertTriangle size={9} /> {s.flaggedCount} flagged
+                                  </span>
+                                )}
+                                <span className="flex items-center gap-1 text-gray-400">
+                                  <Users size={9} /> {s.totalCount} total
+                                </span>
+                              </div>
+                              <div className="h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                                <div className="h-full flex">
+                                  <motion.div
+                                    initial={{ width: 0 }}
+                                    animate={{ width: `${s.totalCount > 0 ? (s.presentCount / s.totalCount) * 100 : 0}%` }}
+                                    transition={{ duration: 0.6, delay: i * 0.05 }}
+                                    className="h-full bg-emerald-500"
+                                  />
+                                  <motion.div
+                                    initial={{ width: 0 }}
+                                    animate={{ width: `${s.totalCount > 0 ? (s.flaggedCount / s.totalCount) * 100 : 0}%` }}
+                                    transition={{ duration: 0.6, delay: i * 0.05 + 0.1 }}
+                                    className="h-full bg-amber-400"
+                                  />
+                                </div>
+                              </div>
+                            </>
+                          )}
                         </motion.div>
                       ))}
                     </div>
@@ -620,21 +891,31 @@ export default function TeacherDashboard() {
               initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
               className="space-y-5"
             >
+              <div className="flex items-center gap-2 bg-blue-50 border border-blue-100 rounded-xl px-4 py-2.5 text-xs text-blue-700">
+                <BarChart3 size={13} className="flex-shrink-0" />
+                Showing all-time data across <strong className="mx-1">{allTotal}</strong> records
+                and <strong className="mx-1">{pastSessions.length}</strong> sessions.
+                <button onClick={fetchAllAttendance} className="ml-auto flex items-center gap-1 text-blue-500 hover:text-blue-700 font-semibold">
+                  <RefreshCw size={11} /> Refresh
+                </button>
+              </div>
+
               <div className="grid md:grid-cols-2 gap-5">
                 <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
                   <h3 className="font-bold text-gray-800 flex items-center gap-2 mb-5">
                     <BarChart3 size={16} className="text-blue-600" /> Trust Score Distribution
                   </h3>
-                  {total === 0 ? (
+                  {allTotal === 0 ? (
                     <div className="text-center py-12 text-gray-300">
-                      <BarChart3 size={32} className="mx-auto mb-2 opacity-30" /><p className="text-sm">No data yet</p>
+                      <BarChart3 size={32} className="mx-auto mb-2 opacity-30" />
+                      <p className="text-sm">No data yet</p>
                     </div>
                   ) : (
                     <ResponsiveContainer width="100%" height={220}>
                       <BarChart data={trustBuckets} barSize={36}>
                         <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" vertical={false} />
                         <XAxis dataKey="range" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
-                        <YAxis tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
+                        <YAxis tick={{ fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
                         <Tooltip content={<CustomTooltip />} />
                         <Bar dataKey="count" name="Students" radius={[6, 6, 0, 0]}>
                           {trustBuckets.map((_, i) => (
@@ -652,7 +933,8 @@ export default function TeacherDashboard() {
                   </h3>
                   {pieData.length === 0 ? (
                     <div className="text-center py-12 text-gray-300">
-                      <Activity size={32} className="mx-auto mb-2 opacity-30" /><p className="text-sm">No data yet</p>
+                      <Activity size={32} className="mx-auto mb-2 opacity-30" />
+                      <p className="text-sm">No data yet</p>
                     </div>
                   ) : (
                     <ResponsiveContainer width="100%" height={220}>
@@ -682,20 +964,21 @@ export default function TeacherDashboard() {
                 ) : (
                   <ResponsiveContainer width="100%" height={200}>
                     <AreaChart data={pastSessions.slice(-10).map((s, i) => ({
-                      name: s.subject?.slice(0, 8) || `S${i + 1}`,
-                      sessions: i + 1,
+                      name:       s.subject?.slice(0, 8) || `S${i + 1}`,
+                      sessions:   i + 1,
+                      attendance: s.pct,
                     }))}>
                       <defs>
                         <linearGradient id="sessionGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.2} />
+                          <stop offset="5%"  stopColor="#3b82f6" stopOpacity={0.2} />
                           <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
                         </linearGradient>
                       </defs>
                       <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" vertical={false} />
                       <XAxis dataKey="name" tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
-                      <YAxis tick={{ fontSize: 11 }} axisLine={false} tickLine={false} />
+                      <YAxis tick={{ fontSize: 11 }} axisLine={false} tickLine={false} domain={[0, 100]} />
                       <Tooltip content={<CustomTooltip />} />
-                      <Area type="monotone" dataKey="sessions" name="Sessions" stroke="#3b82f6"
+                      <Area type="monotone" dataKey="attendance" name="Attendance %" stroke="#3b82f6"
                         strokeWidth={2.5} fill="url(#sessionGrad)"
                         dot={{ fill: "#3b82f6", r: 4, strokeWidth: 2, stroke: "#fff" }} />
                     </AreaChart>
@@ -719,10 +1002,31 @@ export default function TeacherDashboard() {
             </motion.div>
           )}
 
+          {/* ══ AI INTELLIGENCE TAB ══ */}
+          {activeTab === "ai" && (
+            <motion.div key="ai" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}>
+              <AIIntelligencePanel
+                records={allAttendance.map((record: any) => ({
+                  id:          record.id || 0,
+                  studentId:   record.studentId || record.student?.id || record.student_id || 0,
+                  studentName: record.studentName || record.student?.name || record.student?.fullName || "Unknown Student",
+                  batch:       record.batch || record.class?.batch || record.batchName || record.class?.name || "",
+                  subject:     record.subject || record.class?.subject || record.subjectName || record.class?.subjectName || "",
+                  date:        record.date || record.timestamp || record.createdAt || record.attendanceDate || "",
+                  finalStatus: record.finalStatus || record.status || record.attendanceStatus || "UNKNOWN",
+                  trustScore:  record.trustScore || record.fusedTrustScore || record.trust_score || 0,
+                  wifiPeers:   record.wifiPeers || record.wifi_peers,
+                  meshPeers:   record.meshPeers || record.mesh_peers,
+                  onWifi:      record.onWifi || record.on_wifi,
+                  sessionId:   record.sessionId || record.session_id,
+                }))}
+              />
+            </motion.div>
+          )}
+
           {/* ══ TIMETABLE TAB ══ */}
           {activeTab === "timetable" && (
-            <motion.div key="timetable"
-              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+            <motion.div key="timetable" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
               className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6"
             >
               <TimetablePanel
@@ -735,8 +1039,7 @@ export default function TeacherDashboard() {
 
           {/* ══ ALERTS TAB ══ */}
           {activeTab === "alerts" && (
-            <motion.div key="alerts"
-              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+            <motion.div key="alerts" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
               className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-5"
             >
               <div className="flex items-center justify-between">
@@ -748,15 +1051,13 @@ export default function TeacherDashboard() {
                     </span>
                   )}
                 </h2>
-                <button onClick={fetchSpoofAlerts}
-                  className="text-xs text-gray-400 hover:text-blue-600 flex items-center gap-1 transition-colors">
+                <button onClick={fetchSpoofAlerts} className="text-xs text-gray-400 hover:text-blue-600 flex items-center gap-1 transition-colors">
                   <RefreshCw size={12} /> Refresh
                 </button>
               </div>
 
               {spoofAlerts.length === 0 ? (
-                <motion.div
-                  initial={{ scale: 0.95, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
+                <motion.div initial={{ scale: 0.95, opacity: 0 }} animate={{ scale: 1, opacity: 1 }}
                   className="flex flex-col items-center justify-center py-16 bg-emerald-50 border border-emerald-200 rounded-2xl"
                 >
                   <div className="w-16 h-16 rounded-2xl bg-emerald-100 flex items-center justify-center mb-4">
@@ -768,8 +1069,7 @@ export default function TeacherDashboard() {
               ) : (
                 <div className="space-y-3">
                   {spoofAlerts.map((alert, i) => (
-                    <motion.div key={alert.id}
-                      initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }}
+                    <motion.div key={alert.id} initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }}
                       transition={{ delay: i * 0.05 }}
                       className="flex items-start gap-4 bg-red-50 border border-red-200 rounded-xl p-4"
                     >
@@ -797,8 +1097,7 @@ export default function TeacherDashboard() {
 
           {/* ══ MESSAGES TAB ══ */}
           {activeTab === "messages" && (
-            <motion.div key="messages"
-              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+            <motion.div key="messages" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
               className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6"
             >
               <h2 className="font-bold text-gray-800 flex items-center gap-2 mb-5 text-lg">
@@ -810,8 +1109,7 @@ export default function TeacherDashboard() {
 
           {/* ══ QR TAB ══ */}
           {activeTab === "qr" && (
-            <motion.div key="qr"
-              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+            <motion.div key="qr" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
               className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6"
             >
               <h2 className="font-bold text-gray-800 flex items-center gap-2 mb-5 text-lg">
@@ -840,16 +1138,26 @@ export default function TeacherDashboard() {
             </motion.div>
           )}
 
-          {/* ══ SECURITY SETTINGS TAB ══ */}
+          {/* ══ SECURITY TAB ══ */}
           {activeTab === "security" && (
-            <motion.div
-              key="security"
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
+            <motion.div key="security" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
               className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 min-h-[600px]"
             >
               <SecuritySettingsPanel />
+            </motion.div>
+          )}
+
+          {/* ══ PROFILE TAB ══ */}
+          {activeTab === "profile" && (
+            <motion.div key="profile" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+              className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6"
+            >
+              <TeacherProfilePanel
+                onPasswordChanged={() => {
+                  setPasswordChanged(true);
+                  localStorage.setItem("passwordChanged", "true");
+                }}
+              />
             </motion.div>
           )}
 

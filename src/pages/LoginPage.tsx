@@ -1,4 +1,6 @@
 // src/pages/LoginPage.tsx
+// ── UPDATED: passwordChanged flag written correctly for all roles ─────────────
+
 import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { motion } from "framer-motion";
@@ -14,11 +16,11 @@ export default function LoginPage() {
   const navigate = useNavigate();
   const { login } = useAuth();
 
-  const [role, setRole] = useState<Role>("student");
-  const [email, setEmail] = useState("");
+  const [role,     setRole]     = useState<Role>("student");
+  const [email,    setEmail]    = useState("");
   const [password, setPassword] = useState("");
-  const [showPwd, setShowPwd] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [showPwd,  setShowPwd]  = useState(false);
+  const [loading,  setLoading]  = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -32,39 +34,51 @@ export default function LoginPage() {
 
     try {
       let res: any;
-      let userRole: string;
 
       if (role === "student") {
         res = await loginStudent({ email, password });
-        userRole = "student";
+
+        // ── Persist passwordChanged BEFORE navigate so ProtectedDashboard
+        //    reads the correct value on the very first render ──────────────
+        localStorage.setItem(
+          "passwordChanged",
+          String(res?.passwordChanged === true)
+        );
 
         const profile = JSON.parse(localStorage.getItem("student") || "{}");
-        login(localStorage.getItem("token") || "", userRole, profile);
+        login(localStorage.getItem("token") || "", "student", profile);
         toast.success("Welcome Student!");
         navigate("/student");
 
       } else if (role === "admin") {
         res = await loginAdmin({ email, password });
-        userRole = "admin";
 
-        // Extra safety check
         if (res?.role !== "ADMIN" && res?.role?.toUpperCase() !== "ADMIN") {
           toast.error("This account does not have Admin privileges");
           return;
         }
 
+        // Admins skip the password-change gate entirely — no flag needed,
+        // but set it to "true" so ProtectedDashboard never blocks them.
+        localStorage.setItem("passwordChanged", "true");
+
         const profile = JSON.parse(localStorage.getItem("teacher") || "{}");
-        login(localStorage.getItem("token") || "", userRole, profile);
+        login(localStorage.getItem("token") || "", "admin", profile);
         toast.success("Welcome Admin!");
         navigate("/admin");
 
       } else {
         // Teacher
         res = await loginTeacher({ email, password });
-        userRole = "teacher";
+
+        // ── Same pattern as student ───────────────────────────────────────
+        localStorage.setItem(
+          "passwordChanged",
+          String(res?.passwordChanged === true)
+        );
 
         const profile = JSON.parse(localStorage.getItem("teacher") || "{}");
-        login(localStorage.getItem("token") || "", userRole, profile);
+        login(localStorage.getItem("token") || "", "teacher", profile);
         toast.success("Welcome Teacher!");
         navigate("/teacher");
       }
@@ -77,16 +91,17 @@ export default function LoginPage() {
   };
 
   const roleConfig = {
-    student: { label: "Student", icon: <GraduationCap size={16} />, color: "bg-teal-600" },
-    teacher: { label: "Teacher", icon: <BookOpen size={16} />, color: "bg-blue-600" },
-    admin:   { label: "Admin",   icon: <Lock size={16} />, color: "bg-purple-600" },
+    student: { label: "Student", icon: <GraduationCap size={16} />, color: "bg-teal-600"   },
+    teacher: { label: "Teacher", icon: <BookOpen size={16} />,      color: "bg-blue-600"   },
+    admin:   { label: "Admin",   icon: <Lock size={16} />,          color: "bg-purple-600" },
   };
 
   return (
     <div
       className="min-h-screen flex items-center justify-center p-4 bg-cover bg-center relative"
       style={{
-        backgroundImage: "url('https://images.unsplash.com/photo-1522202176988-66273c2fd55f?q=80&w=2071&auto=format&fit=crop')",
+        backgroundImage:
+          "url('https://images.unsplash.com/photo-1522202176988-66273c2fd55f?q=80&w=2071&auto=format&fit=crop')",
       }}
     >
       <div className="absolute inset-0 bg-black/50" />
@@ -128,10 +143,12 @@ export default function LoginPage() {
             ))}
           </div>
 
-          {/* Login Form */}
+          {/* Form */}
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="block text-sm font-medium text-white mb-1">Email / Student Code</label>
+              <label className="block text-sm font-medium text-white mb-1">
+                Email / Student Code
+              </label>
               <input
                 type="text"
                 value={email}
@@ -167,10 +184,7 @@ export default function LoginPage() {
               className={`w-full ${roleConfig[role].color} hover:opacity-90 text-white py-3 rounded-xl text-sm font-semibold shadow-lg`}
             >
               {loading ? (
-                <>
-                  <Loader2 size={16} className="animate-spin mr-2" />
-                  Signing in...
-                </>
+                <><Loader2 size={16} className="animate-spin mr-2" /> Signing in...</>
               ) : (
                 `Sign in as ${roleConfig[role].label}`
               )}

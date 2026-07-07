@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
-import { AlertTriangle, Shield, RefreshCw, Eye } from "lucide-react";
-import { getApiBase } from "@/lib/api";
+import { AlertTriangle, Shield, RefreshCw } from "lucide-react";
+import { apiFetch } from "@/lib/api";
 import { toast } from "sonner";
 
 interface FraudRecord {
@@ -18,16 +18,11 @@ interface FraudRecord {
 export default function AdminFraudPanel() {
   const [records, setRecords] = useState<FraudRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const token = localStorage.getItem("token");
 
   const fetchFraudRecords = async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${getApiBase()}/attendance/flagged`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) throw new Error("Failed");
-      const data = await res.json();
+      const data = await apiFetch("/attendance/flagged");
       setRecords(Array.isArray(data) ? data : []);
     } catch {
       toast.error("Failed to load fraud records");
@@ -61,9 +56,9 @@ export default function AdminFraudPanel() {
       {/* Summary bar */}
       <div className="grid grid-cols-3 gap-4">
         {[
-          { label: "Total Flagged",  value: records.length,                                      color: "text-red-600",   bg: "bg-red-50"   },
-          { label: "High Risk",      value: records.filter(r => r.fraudScore >= 70).length,      color: "text-red-700",   bg: "bg-red-100"  },
-          { label: "Suspicious",     value: records.filter(r => r.fraudScore >= 40 && r.fraudScore < 70).length, color: "text-amber-700", bg: "bg-amber-50" },
+          { label: "Total Flagged", value: records.length,                                                         color: "text-red-600",   bg: "bg-red-50"   },
+          { label: "High Risk",     value: records.filter(r => r.fraudScore >= 70).length,                         color: "text-red-700",   bg: "bg-red-100"  },
+          { label: "Suspicious",    value: records.filter(r => r.fraudScore >= 40 && r.fraudScore < 70).length,    color: "text-amber-700", bg: "bg-amber-50" },
         ].map(s => (
           <div key={s.label} className={`${s.bg} rounded-xl p-4 text-center`}>
             <p className={`text-3xl font-black ${s.color}`}>{s.value}</p>

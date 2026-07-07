@@ -61,7 +61,7 @@ export default function FaceVerificationModal({ studentId, onVerified, onClose }
         const [, res] = await Promise.all([
           loadFaceModels(),
           fetch(`${getApiBase()}/students/${studentId}/face-embedding`, {
-            headers: { Authorization: `Bearer ${token}` },
+            headers: { Authorization: `Bearer ${token}`, "ngrok-skip-browser-warning": "true" },
           }),
         ]);
 

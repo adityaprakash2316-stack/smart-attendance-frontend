@@ -1,4 +1,4 @@
-import * as faceapi from "face-api.js";
+import * as faceapi from "@vladmandic/face-api";
 
 let modelsLoaded = false;
 
@@ -8,7 +8,7 @@ export async function loadFaceModels(): Promise<void> {
   const MODEL_URL = "/model";
 
   await Promise.all([
-    faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+    faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
     faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
     faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
   ]);
@@ -24,7 +24,7 @@ export async function getFaceDescriptor(
   await loadFaceModels();
 
   const detection = await faceapi
-    .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+    .detectSingleFace(video, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3 }))
     .withFaceLandmarks()
     .withFaceDescriptor();
 
@@ -66,3 +66,8 @@ export function compareFaceWithStored(
     return false;
   }
 }
+
+
+
+
+

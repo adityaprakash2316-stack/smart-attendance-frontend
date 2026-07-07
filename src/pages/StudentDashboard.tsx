@@ -1,20 +1,30 @@
 /**
- * StudentDashboard.tsx — Merged + Bug-fixed + Face Verification + Face Registration
+ * StudentDashboard.tsx  —  COMBINED v8
+ *
+ * CHANGES from v7:
+ * - Added useStudentVerification hook + VerificationPopup (Live Presence Verification)
  */
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   MapPin, Wifi, Network, Radio,
-  Shield, AlertTriangle, CheckCircle2, Loader2,
+  AlertTriangle, CheckCircle2, Loader2,
   BookOpen, Calendar, RefreshCw,
   MessageSquare, Bell, Download, Clock, QrCode,
-  Zap, Activity, Star, Camera,
+  Activity, Star, KeyRound, User,
 } from "lucide-react";
 import DashboardHeader          from "@/components/DashboardHeader";
 import FaceVerificationModal    from "@/components/FaceVerificationModal";
 import FaceRegistrationModal    from "@/components/FaceRegistrationModal";
+import NeuralCheckIn            from "@/components/NeuralCheckIn";
+import GeofenceStatusBadge      from "@/components/GeofenceStatusBadge";
 import AIChatWidget             from "@/components/AIChatWidget";
+import StudentAttendanceView    from "@/components/StudentAttendanceView";
+import StudentProfilePanel      from "@/components/StudentProfilePanel";
+import VerificationPopup        from "@/components/VerificationPopup";          // ← NEW
+import { useStudentVerification } from "@/hooks/useStudentVerification";         // ← NEW
+import { useLocationHeartbeat } from "@/hooks/useLocationHeartbeat";
 import { useGeolocation }       from "@/hooks/use-geolocation";
 import { useNetworkInfo }       from "@/hooks/use-network-info";
 import { useMeshNetwork }       from "@/hooks/use-mesh-network";
@@ -34,7 +44,7 @@ import StudentQrScanner    from "@/components/StudentQrScanner";
 
 type CheckInStage  = "idle" | "locating" | "verifying" | "face" | "scoring" | "submitting" | "done" | "failed";
 type SessionStatus = "idle" | "temporary" | "final";
-type ActiveTab     = "dashboard" | "messages" | "qr";
+type ActiveTab     = "dashboard" | "messages" | "qr" | "profile";
 
 interface ActiveSession {
   id:           number;
@@ -44,6 +54,9 @@ interface ActiveSession {
   radiusMeters: number;
   wifiLocked:   boolean;
   wifiName:     string;
+  wifiBssid:    string | null;
+  latitude?:    number | null;
+  longitude?:   number | null;
   active:       boolean;
   startTime?:   string;
 }
@@ -83,6 +96,8 @@ interface ScoreBreakdown {
   wifiPeers: number;
   mesh:      number;
   rssi:      number;
+  face:      number;
+  pattern:   number;
 }
 
 interface PendingCheckIn {
@@ -94,7 +109,7 @@ interface PendingCheckIn {
   };
   meshResult:        { peersDetected: number; wifiPeersDetected: number };
   freshIp:           string;
-  livenessChallenge: string;   // whichever challenge ran in FaceVerificationModal
+  livenessChallenge: string;
 }
 
 // ── Tooltip ────────────────────────────────────────────────────────────────
@@ -127,7 +142,19 @@ const StudentDashboard = () => {
   const authHeaders: Record<string, string> = {
     Authorization:  `Bearer ${token}`,
     "Content-Type": "application/json",
+    "ngrok-skip-browser-warning": "true",
   };
+
+  // ── Password security banner state ────────────────────────────────────────
+  const [passwordChanged, setPasswordChanged] = useState<boolean>(
+    localStorage.getItem("passwordChanged") === "true"
+  );
+
+  // ── Live Presence Verification hook ──────────────────────────────────────  // ← NEW
+  const { activeVerification, dismiss } = useStudentVerification({             // ← NEW
+    studentId,                                                                  // ← NEW
+    batch: studentBatch,                                                        // ← NEW
+  });                                                                           // ← NEW
 
   // ── State ────────────────────────────────────────────────────────────────
 
@@ -143,7 +170,7 @@ const StudentDashboard = () => {
   const [verifying,     setVerifying]     = useState(false);
 
   const [scoreBreakdown, setScoreBreakdown] = useState<ScoreBreakdown>({
-    total: 0, gps: 0, wifi: 0, wifiPeers: 0, mesh: 0, rssi: 0,
+    total: 0, gps: 0, wifi: 0, wifiPeers: 0, mesh: 0, rssi: 0, face: 0, pattern: 0,
   });
 
   const [geofenceElapsed,  setGeofenceElapsed]  = useState(0);
@@ -154,10 +181,14 @@ const StudentDashboard = () => {
   const [checkedInAttendanceId, setCheckedInAttendanceId] = useState<number | null>(null);
   const [wasPartiallyFlagged,   setWasPartiallyFlagged]   = useState(false);
 
-  // ── Face verification + registration state ────────────────────────────────
+  // Face modal state
   const [showFaceModal,    setShowFaceModal]    = useState(false);
   const [showFaceRegister, setShowFaceRegister] = useState(false);
   const [pendingCheckIn,   setPendingCheckIn]   = useState<PendingCheckIn | null>(null);
+
+  // ── GPS out-of-zone countdown ────────────────────────────────────────────
+  const [outSeconds, setOutSeconds] = useState(0);
+  const outTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const activeSessionRef = useRef<ActiveSession | null>(null);
   useEffect(() => { activeSessionRef.current = activeSession; }, [activeSession]);
@@ -173,6 +204,33 @@ const StudentDashboard = () => {
 
   const { notification, clearNotification, connected } =
     useSessionWebSocket(studentBatch || null);
+
+  // ── GPS location heartbeat ────────────────────────────────────────────────
+  const locationHeartbeat = useLocationHeartbeat({
+    sessionId:  activeSession?.id ?? null,
+    studentId,
+    active:     sessionStatus === "temporary",
+    token,
+    intervalMs: 60_000,
+    onFlagged: (_dist, reason) => {
+      toast.error(`⚠️ GPS flagged: ${reason}. You have been marked absent.`);
+      setSessionStatus("idle");
+    },
+  });
+
+  useEffect(() => {
+    if (locationHeartbeat.status === "out" || locationHeartbeat.status === "gps_off") {
+      if (!outTimerRef.current) {
+        outTimerRef.current = setInterval(() => setOutSeconds(s => s + 1), 1_000);
+      }
+    } else {
+      if (outTimerRef.current) { clearInterval(outTimerRef.current); outTimerRef.current = null; }
+      setOutSeconds(0);
+    }
+    return () => {
+      if (outTimerRef.current) { clearInterval(outTimerRef.current); outTimerRef.current = null; }
+    };
+  }, [locationHeartbeat.status]);
 
   // ── Data fetching ─────────────────────────────────────────────────────────
 
@@ -199,6 +257,21 @@ const StudentDashboard = () => {
     } catch { /* non-critical */ }
   }, [studentId, token]);
 
+  const mapSession = useCallback((s: any): ActiveSession => ({
+    id:           s.id,
+    subject:      s.subject      ?? "",
+    classroom:    s.classroom    ?? "",
+    batch:        s.batch        ?? "",
+    radiusMeters: s.radiusMeters ?? 100,
+    wifiLocked:   s.wifiLocked   ?? false,
+    wifiName:     s.wifiName     ?? s.wifiSsid ?? "",
+    wifiBssid:    s.wifiBssid    ?? null,
+    latitude:     s.latitude     ?? null,
+    longitude:    s.longitude    ?? null,
+    active:       s.active       ?? true,
+    startTime:    s.startTime,
+  }), []);
+
   const fetchActiveSession = useCallback(async () => {
     try {
       const url = studentBatch
@@ -206,17 +279,18 @@ const StudentDashboard = () => {
         : `${getApiBase()}/sessions/active`;
       const res = await fetch(url, { headers: authHeaders });
       if (!res.ok) return;
-      const data: ActiveSession[] = await res.json();
+      const data: any[] = await res.json();
       if (data.length === 0) { setActiveSession(null); return; }
+
       setActiveSession((prev) => {
         if (prev?.id) {
           const match = data.find((s) => s.id === prev.id);
-          return match ?? null;
+          return match ? mapSession(match) : null;
         }
-        return data[0];
+        return mapSession(data[0]);
       });
     } catch { /* non-critical */ }
-  }, [studentBatch, token]);
+  }, [studentBatch, token, mapSession]);
 
   const fetchMessages = useCallback(async () => {
     try {
@@ -230,7 +304,7 @@ const StudentDashboard = () => {
     } catch { /* non-critical */ }
   }, [studentId, token]);
 
-  // ── WebSocket event handling ──────────────────────────────────────────────
+  // ── WebSocket ─────────────────────────────────────────────────────────────
 
   useEffect(() => {
     if (!notification) return;
@@ -244,11 +318,14 @@ const StudentDashboard = () => {
         radiusMeters: 100,
         wifiLocked:   false,
         wifiName:     "",
+        wifiBssid:    null,
+        latitude:     null,
+        longitude:    null,
         active:       true,
         startTime:    notification.startTime ?? new Date().toISOString(),
       });
       setTimeout(fetchActiveSession, 800);
-      toast.info(`📣 ${notification.subject} session started${notification.classroom ? ` in ${notification.classroom}` : ""}!`);
+      toast.info(`📣 ${notification.subject} session started!`);
       clearNotification();
       return;
     }
@@ -258,7 +335,7 @@ const StudentDashboard = () => {
       setSessionStatus("idle");
       setShowFaceModal(false);
       setPendingCheckIn(null);
-      setCheckInStage((prev) => prev === "done" || prev === "failed" ? "idle" : prev);
+      setCheckInStage((prev) => (prev === "done" || prev === "failed" ? "idle" : prev));
       setTimeout(fetchActiveSession, 800);
       toast.warning(`🔒 ${notification.subject} session has ended.`);
       clearNotification();
@@ -323,11 +400,8 @@ const StudentDashboard = () => {
               `${getApiBase()}/attendance/${checkedInAttendanceId}/finalize`,
               { method: "PATCH", headers: authHeaders }
             );
-            if (res.ok) {
-              toast.success("✅ Full attendance confirmed!");
-            } else {
-              toast.warning("Could not auto-confirm attendance. Contact your teacher.");
-            }
+            if (res.ok) toast.success("✅ Full attendance confirmed!");
+            else        toast.warning("Could not auto-confirm. Contact your teacher.");
           } catch {
             toast.error("Network error while finalizing attendance.");
           }
@@ -376,10 +450,21 @@ const StudentDashboard = () => {
         activeSession.id, studentId, activeSession.wifiName ?? "", freshIp, freshSubnet
       );
 
+      console.log("[CheckIn] WiFi signals:", {
+        isOnWifi:         net.isWifi || Boolean(freshIp),
+        localIp:          freshIp,
+        estimatedRssi:    net.averageRssi,
+        signalStrength:   net.signalStrength,
+        sessionWifiName:  activeSession.wifiName,
+        sessionWifiBssid: activeSession.wifiBssid,
+        studentWifiBssid: "(browser cannot read — always null)",
+        expectedWifiPts:  (net.isWifi || Boolean(freshIp)) ? "20/20 (WiFi-only tier)" : "0/20",
+      });
+
       await runValidation({
         position,
-        sessionLat:              position.latitude,
-        sessionLon:              position.longitude,
+        sessionLat:              activeSession.latitude  ?? position.latitude,
+        sessionLon:              activeSession.longitude ?? position.longitude,
         radiusMeters:            activeSession.radiusMeters ?? 100,
         bluetoothResult:         { detected: false, rssi: 0, deviceId: "" },
         networkInfo:             { ...net, localIp: freshIp, subnet: freshSubnet },
@@ -390,15 +475,18 @@ const StudentDashboard = () => {
       });
 
       setCheckInStage("scoring");
+
+      const isOnWifiNow = net.isWifi || Boolean(freshIp);
+
       const trust = calculateInitialScore({
         gpsPassed:      true,
-        wifiBssidMatch: net.isWifi || Boolean(freshIp),
+        wifiBssidMatch: isOnWifiNow,
         deviceValid:    true,
         meshPeerCount:  meshResult.peersDetected,
         wifiPeerCount:  meshResult.wifiPeersDetected > 0
           ? meshResult.wifiPeersDetected
-          : net.isWifi || Boolean(freshIp) ? 1 : 0,
-        averageRssi: net.averageRssi ?? -65,
+          : isOnWifiNow ? 1 : 0,
+        averageRssi:    net.averageRssi ?? -65,
       });
 
       const breakdown: ScoreBreakdown = {
@@ -408,13 +496,15 @@ const StudentDashboard = () => {
         wifiPeers: trust.breakdown.wifiPeers,
         mesh:      trust.breakdown.mesh,
         rssi:      trust.breakdown.rssi,
+        face:      0,
+        pattern:   0,
       };
 
       setScoreBreakdown(breakdown);
 
-      if (trust.breakdown.total < 50) {
+      if (trust.breakdown.total < 30) {
         setCheckInStage("failed");
-        toast.error(`Trust score too low (${trust.breakdown.total}%). Check-in rejected.`);
+        toast.error(`Trust score too low (${trust.breakdown.total}%). Check location and WiFi.`);
         setVerifying(false);
         return;
       }
@@ -426,7 +516,7 @@ const StudentDashboard = () => {
         net:               { ...net, localIp: freshIp },
         meshResult,
         freshIp,
-        livenessChallenge: "",   // filled by onVerified callback once liveness completes
+        livenessChallenge: "",
       });
 
       setCheckInStage("face");
@@ -461,6 +551,13 @@ const StudentDashboard = () => {
       return;
     }
 
+    setScoreBreakdown((prev) => {
+      const faceScore    = 8;
+      const patternScore = 5;
+      const newTotal     = Math.min(100, prev.total + faceScore + patternScore);
+      return { ...prev, face: faceScore, pattern: patternScore, total: newTotal };
+    });
+
     const { trustScore, breakdown, position, net, meshResult, freshIp } = pendingCheckIn;
 
     setCheckInStage("submitting");
@@ -474,30 +571,33 @@ const StudentDashboard = () => {
         body: JSON.stringify({
           studentId,
           studentName,
-          batch:          studentBatch,
-          sessionId:      activeSession.id,
-          subject:        activeSession.subject,
-          classroom:      activeSession.classroom,
-          status:         "TEMP_PRESENT",
-          date:           new Date().toISOString().split("T")[0],
-          latitude:       position.latitude,
-          longitude:      position.longitude,
+          batch:             studentBatch,
+          sessionId:         activeSession.id,
+          subject:           activeSession.subject,
+          classroom:         activeSession.classroom,
+          status:            "TEMP_PRESENT",
+          date:              new Date().toISOString().split("T")[0],
+          latitude:          position.latitude,
+          longitude:         position.longitude,
           trustScore,
-          networkType:    net.type,
-          meshPeers:      meshResult.peersDetected,
-          wifiPeers:      meshResult.wifiPeersDetected ?? 0,
-          onWifi:         net.isWifi || Boolean(freshIp),
-          averageRssi:    net.averageRssi,
+          networkType:       net.type,
+          meshPeers:         meshResult.peersDetected,
+          wifiPeers:         meshResult.wifiPeersDetected ?? 0,
+          onWifi:            net.isWifi || Boolean(freshIp),
+          averageRssi:       net.averageRssi,
           insideGeofence:    true,
           faceVerified:      faceMatched,
-          livenessVerified:  true,            // liveness modal always runs before this point
-          livenessChallenge: livenessChallenge || "none",  // actual challenge used (e.g. "blink", "turn_left")
+          livenessVerified:  true,
+          livenessChallenge: livenessChallenge || "none",
+          wifiBssid:         null,
+          sessionWifiBssid:  activeSession.wifiBssid ?? null,
+          sessionWifiName:   activeSession.wifiName  ?? null,
         }),
       });
 
       if (res.status === 409) {
-        const err = await res.json();
-        toast.warning(err.error ?? "Already checked in.");
+        const err = await res.json().catch(() => ({}));
+        toast.warning(err.error ?? "Already checked in for this session.");
         setCheckInStage("idle");
         setPendingCheckIn(null);
         setVerifying(false);
@@ -511,13 +611,27 @@ const StudentDashboard = () => {
       setCheckInStage("done");
       setSessionStatus("temporary");
 
+      if (typeof saved.trustScore === "number" && saved.trustScore > 0) {
+        setScoreBreakdown({
+          total:     saved.trustScore,
+          gps:       saved.spatialAnchorScore  ?? saved.gpsScore        ?? breakdown.gps,
+          wifi:      saved.networkLinkScore    ?? saved.wifiScore       ?? breakdown.wifi,
+          wifiPeers: saved.signalGhostsScore   ?? saved.wifiPeersScore  ?? breakdown.wifiPeers,
+          mesh:      saved.meshPulseScore      ?? saved.meshScore       ?? breakdown.mesh,
+          rssi:      saved.signalPurityScore   ?? saved.rssiScore       ?? breakdown.rssi,
+          face:      saved.biometricGhostScore ?? saved.faceScore       ?? 8,
+          pattern:   saved.patternShadowScore  ?? saved.patternScore    ?? 5,
+        });
+      }
+
       await fetchAttendance();
       await fetchSubjectSummary();
 
+      const finalScore = saved.trustScore ?? trustScore;
       if (saved.finalStatus === "FLAGGED") {
-        toast.warning(`⚠️ Partially present (score: ${trustScore}%). Stay for the full session to confirm!`);
+        toast.warning(`⚠️ Partially present (score: ${finalScore}%). Stay for the full session!`);
       } else {
-        toast.success(`✅ Check-in recorded (score: ${trustScore}%). Stay for the full session!`);
+        toast.success(`✅ Check-in recorded (score: ${finalScore}%). Stay for the full session!`);
       }
 
     } catch (err: any) {
@@ -570,8 +684,6 @@ const StudentDashboard = () => {
   const percentage = total > 0 ? Math.round((present / total) * 100) : 0;
   const isAtRisk   = percentage < 75;
 
-  // ── AI Chat context ───────────────────────────────────────────────────────
-
   const chatContext = JSON.stringify({
     studentName,
     studentBatch,
@@ -604,72 +716,7 @@ const StudentDashboard = () => {
     }));
   })();
 
-  const validationChecks = [
-    { label: "GPS",        passed: checkInStage !== "idle" },
-    { label: "Anti-Spoof", passed: checkInStage !== "idle" },
-    { label: "WiFi",       passed: scoreBreakdown.wifi > 0 },
-    { label: "Mesh",       passed: scoreBreakdown.mesh > 0 },
-    { label: "Peers",      passed: scoreBreakdown.wifiPeers > 0 },
-    { label: "RSSI",       passed: scoreBreakdown.rssi > 0 },
-    { label: "Face ID",    passed: checkInStage === "done" || sessionStatus !== "idle" },
-  ];
-  const passedChecks = validationChecks.filter((c) => c.passed).length;
-
-  const scoreDisplayItems = [
-    { label: "GPS / Geofence", score: scoreBreakdown.gps,       max: 25, icon: <MapPin  size={13} /> },
-    { label: "College WiFi",   score: scoreBreakdown.wifi,      max: 15, icon: <Wifi    size={13} /> },
-    { label: "WiFi Peers",     score: scoreBreakdown.wifiPeers, max: 25, icon: <Network size={13} /> },
-    { label: "Mesh Peers",     score: scoreBreakdown.mesh,      max: 15, icon: <Network size={13} /> },
-    { label: "Signal (RSSI)",  score: scoreBreakdown.rssi,      max: 20, icon: <Radio   size={13} /> },
-  ];
-
-  const stageLabel: Record<CheckInStage, string> = {
-    idle:       "",
-    locating:   "Acquiring GPS…",
-    verifying:  "Verifying network…",
-    face:       "Verifying identity…",
-    scoring:    "Calculating trust score…",
-    submitting: "Submitting attendance…",
-    done:       "Done!",
-    failed:     "Failed",
-  };
-
-  const heartbeatColor = wasPartiallyFlagged
-    ? { bg: "bg-amber-50", border: "border-amber-100", bar: "bg-amber-400",
-        text: "text-amber-800", sub: "text-amber-600", time: "text-amber-500" }
-    : { bg: "bg-teal-50",  border: "border-teal-100",  bar: "bg-teal-500",
-        text: "text-teal-800",  sub: "text-teal-600",  time: "text-teal-500" };
-
-  const isOnWifi    = networkInfo.isWifi || Boolean(localIp);
-  const formatTimer = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, "0")}`;
-  const timeLeft    = Math.max(0, geofenceRequired - geofenceElapsed);
-
-  const ringColor =
-    scoreBreakdown.total >= 75 ? "#10b981"
-    : scoreBreakdown.total >= 50 ? "#f59e0b"
-    : "#ef4444";
-
-  const ringBadgeLabel = () => {
-    if (sessionStatus === "final")                                    return { label: "✅ Fully Present",      cls: "bg-emerald-100 text-emerald-700" };
-    if (scoreBreakdown.total >= 75 && sessionStatus === "temporary") return { label: "⏳ Partially Present",  cls: "bg-blue-100 text-blue-700" };
-    if (scoreBreakdown.total >= 50 && sessionStatus === "temporary") return { label: "⚠️ Flagged — stay on", cls: "bg-amber-100 text-amber-700" };
-    if (scoreBreakdown.total >= 75)                                  return { label: "Temp Present",          cls: "bg-blue-100 text-blue-700" };
-    if (scoreBreakdown.total >= 50)                                  return { label: "⚠️ Flagged",            cls: "bg-amber-100 text-amber-700" };
-    return                                                                  { label: "Absent",               cls: "bg-red-100 text-red-600" };
-  };
-
-  const statusBadge = (status?: string) => {
-    switch (status) {
-      case "PRESENT":
-        return <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700"><CheckCircle2 size={11} /> Present</span>;
-      case "TEMP_PRESENT":
-        return <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-full bg-blue-100 text-blue-700"><Clock size={11} /> Partial</span>;
-      case "FLAGGED":
-        return <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-full bg-amber-100 text-amber-700"><AlertTriangle size={11} /> Flagged</span>;
-      default:
-        return <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-full bg-red-100 text-red-600">Absent</span>;
-    }
-  };
+  const isOnWifi = networkInfo.isWifi || Boolean(localIp);
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -693,9 +740,44 @@ const StudentDashboard = () => {
         />
       )}
 
+      {/* ── Live Presence Verification Popup ── */}
+      <AnimatePresence>
+        {activeVerification && (
+          <VerificationPopup
+            verificationSessionId={activeVerification.verificationSessionId}
+            timeoutSeconds={activeVerification.timeoutSeconds}
+            expiresAt={activeVerification.expiresAt}
+            subject={activeVerification.subject}
+            teacherName={activeVerification.teacherName}
+            studentId={studentId}
+            onDone={() => dismiss()}
+          />
+        )}
+      </AnimatePresence>
+
       <DashboardHeader role="student" name={studentName} unreadCount={unreadCount} />
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+
+        {/* ── Password Security Banner ── */}
+        {!passwordChanged && (
+          <div className="flex items-start gap-3 bg-yellow-50 border border-yellow-300 text-yellow-800 px-4 py-3 rounded-xl">
+            <KeyRound size={18} className="mt-0.5 shrink-0 text-yellow-600" />
+            <div>
+              <p className="text-sm font-semibold">Security Notice</p>
+              <p className="text-sm">
+                Your account is using the default password. Please change it in{" "}
+                <button
+                  onClick={() => setActiveTab("profile")}
+                  className="underline font-semibold text-yellow-700 hover:text-yellow-900"
+                >
+                  Profile Settings
+                </button>
+                {" "}to secure your account.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* ── WebSocket notification banner ── */}
         <AnimatePresence>
@@ -743,7 +825,9 @@ const StudentDashboard = () => {
                 </div>
               </div>
               <div className="mt-3 inline-flex items-center gap-1.5 bg-white/20 backdrop-blur-sm rounded-full px-3 py-1 text-xs font-semibold">
-                {isAtRisk ? <><AlertTriangle size={12} /> At Risk — below 75% threshold</> : <><Star size={12} /> Good Standing</>}
+                {isAtRisk
+                  ? <><AlertTriangle size={12} /> At Risk — below 75% threshold</>
+                  : <><Star size={12} /> Good Standing</>}
               </div>
             </div>
             <div className="flex flex-col items-end gap-3">
@@ -752,7 +836,11 @@ const StudentDashboard = () => {
                 {connected ? "Live updates" : "Reconnecting…"}
               </div>
               <div className="grid grid-cols-3 gap-3">
-                {[{ label: "Present", value: present }, { label: "Absent", value: total - present }, { label: "Flagged", value: flagged }].map((s) => (
+                {[
+                  { label: "Present", value: present },
+                  { label: "Absent",  value: total - present },
+                  { label: "Flagged", value: flagged },
+                ].map((s) => (
                   <div key={s.label} className="bg-white/20 backdrop-blur-sm rounded-xl px-4 py-3 text-center">
                     <p className="text-2xl font-bold">{s.value}</p>
                     <p className="text-white/70 text-xs mt-0.5">{s.label}</p>
@@ -797,13 +885,16 @@ const StudentDashboard = () => {
         {/* ── Tab nav ── */}
         <div className="flex gap-1 bg-white border border-gray-200 rounded-xl p-1 shadow-sm w-fit">
           {([
-            { v: "dashboard" as const, icon: <Shield size={14} />,       label: "Dashboard" },
+            { v: "dashboard" as const, icon: <Network size={14} />,       label: "Dashboard" },
             { v: "messages"  as const, icon: <MessageSquare size={14} />, label: "Messages"  },
             { v: "qr"        as const, icon: <QrCode size={14} />,        label: "QR Scan"   },
+            { v: "profile"   as const, icon: <User size={14} />,          label: "Profile"   },
           ]).map(({ v, icon, label }) => (
             <button key={v} onClick={() => setActiveTab(v)}
               className={`relative flex items-center gap-2 py-2 px-4 rounded-lg text-sm font-medium transition-all whitespace-nowrap ${
-                activeTab === v ? "bg-teal-600 text-white shadow-sm" : "text-gray-500 hover:text-gray-800 hover:bg-gray-50"
+                activeTab === v
+                  ? "bg-teal-600 text-white shadow-sm"
+                  : "text-gray-500 hover:text-gray-800 hover:bg-gray-50"
               }`}
             >
               {icon} {label}
@@ -820,8 +911,10 @@ const StudentDashboard = () => {
 
           {/* ════ DASHBOARD TAB ════ */}
           {activeTab === "dashboard" && (
-            <motion.div key="dashboard" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} className="space-y-6">
-
+            <motion.div key="dashboard"
+              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+              className="space-y-6"
+            >
               {/* Session banner */}
               {activeSession ? (
                 <div className="flex items-center justify-between bg-emerald-50 border border-emerald-200 rounded-xl px-5 py-3">
@@ -831,8 +924,16 @@ const StudentDashboard = () => {
                       <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500" />
                     </span>
                     <div>
-                      <p className="text-sm font-semibold text-emerald-800">{activeSession.subject} · {activeSession.classroom}</p>
-                      <p className="text-xs text-emerald-600">{activeSession.radiusMeters}m radius{activeSession.batch ? ` · Batch ${activeSession.batch}` : ""}</p>
+                      <p className="text-sm font-semibold text-emerald-800">
+                        {activeSession.subject} · {activeSession.classroom}
+                      </p>
+                      <p className="text-xs text-emerald-600">
+                        {activeSession.radiusMeters}m radius
+                        {activeSession.batch ? ` · Batch ${activeSession.batch}` : ""}
+                        {activeSession.latitude
+                          ? ` · 📍 ${activeSession.latitude.toFixed(4)}, ${activeSession.longitude?.toFixed(4)}`
+                          : " · ⚠️ No GPS anchor"}
+                      </p>
                     </div>
                   </div>
                   <span className="text-xs font-semibold px-3 py-1 bg-emerald-100 text-emerald-700 rounded-full">● Live</span>
@@ -840,173 +941,48 @@ const StudentDashboard = () => {
               ) : (
                 <div className="flex items-center gap-3 bg-gray-100 border border-gray-200 rounded-xl px-5 py-3 text-sm text-gray-500">
                   <Network size={15} className="text-gray-400" />
-                  {studentBatch ? `No active session for batch ${studentBatch}` : "No active session right now"}
+                  {studentBatch
+                    ? `No active session for batch ${studentBatch}`
+                    : "No active session right now"}
                 </div>
               )}
 
+              {/* ── Charts grid: NeuralCheckIn + Weekly Trend ── */}
               <div className="grid lg:grid-cols-5 gap-6">
 
-                {/* ── Check-in panel ── */}
-                <div className="lg:col-span-2 space-y-4">
-                  <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-5">
-                    <div className="flex items-center justify-between">
-                      <h2 className="font-bold text-gray-800 flex items-center gap-2">
-                        <Shield size={17} className="text-teal-600" /> Secure Check-in
-                      </h2>
-                      <div className={`flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full font-medium ${isOnWifi ? "bg-blue-50 text-blue-700" : "bg-gray-100 text-gray-500"}`}>
-                        <Wifi size={11} />{isOnWifi ? networkInfo.signalStrength || "WiFi" : "Detecting…"}
-                      </div>
-                    </div>
+                {/* ── LEFT: Neural Check-in + GeofenceStatusBadge ── */}
+                <div className="lg:col-span-2 space-y-3">
+                  <NeuralCheckIn
+                    activeSession={activeSession}
+                    sessionStatus={sessionStatus}
+                    checkInStage={checkInStage}
+                    scoreBreakdown={scoreBreakdown}
+                    wasPartiallyFlagged={wasPartiallyFlagged}
+                    geofenceElapsed={geofenceElapsed}
+                    geofenceRequired={geofenceRequired}
+                    entryTime={entryTime}
+                    isOnWifi={isOnWifi}
+                    signalLabel={networkInfo.signalStrength || "WiFi"}
+                    onCheckIn={handleMarkAttendance}
+                    onRegisterFace={() => setShowFaceRegister(true)}
+                    onRetry={handleMarkAttendance}
+                  />
 
-                    {/* Trust ring */}
-                    {checkInStage !== "idle" && checkInStage !== "locating" && checkInStage !== "face" && (
-                      <div className="flex flex-col items-center py-4">
-                        <div className="relative w-28 h-28">
-                          <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
-                            <circle cx="50" cy="50" r="42" fill="none" stroke="#f0fdf4" strokeWidth="10" />
-                            <circle cx="50" cy="50" r="42" fill="none" stroke={ringColor} strokeWidth="10"
-                              strokeDasharray={`${(scoreBreakdown.total / 100) * 264} 264`}
-                              strokeLinecap="round" className="transition-all duration-700" />
-                          </svg>
-                          <div className="absolute inset-0 flex flex-col items-center justify-center">
-                            <span className={`text-2xl font-black ${scoreBreakdown.total >= 75 ? "text-emerald-600" : scoreBreakdown.total >= 50 ? "text-amber-500" : "text-red-500"}`}>
-                              {scoreBreakdown.total}%
-                            </span>
-                            <span className="text-[10px] text-gray-400 font-medium">trust</span>
-                          </div>
-                        </div>
-                        <span className={`mt-2 text-xs font-semibold px-3 py-1 rounded-full ${ringBadgeLabel().cls}`}>
-                          {ringBadgeLabel().label}
-                        </span>
-                        {sessionStatus === "temporary" && (
-                          <p className="mt-2 text-xs text-gray-400 text-center px-2">
-                            {wasPartiallyFlagged
-                              ? "Stay in class for the full session to confirm attendance."
-                              : "Great! Stay in class — attendance locks in when the timer ends."}
-                          </p>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Face step indicator */}
-                    {checkInStage === "face" && (
-                      <div className="flex flex-col items-center py-8 gap-3">
-                        <Loader2 size={40} className="text-teal-500 animate-spin" />
-                        <p className="text-sm font-semibold text-gray-700">Face verification in progress…</p>
-                        <p className="text-xs text-gray-400">Complete the camera check to continue</p>
-                      </div>
-                    )}
-
-                    {/* Score bars */}
-                    {checkInStage !== "idle" && checkInStage !== "locating" && checkInStage !== "face" && (
-                      <div className="space-y-2.5">
-                        {scoreDisplayItems.map((item) => {
-                          const pct = item.max > 0 ? Math.min((item.score / item.max) * 100, 100) : 0;
-                          return (
-                            <div key={item.label}>
-                              <div className="flex justify-between text-xs text-gray-500 mb-1">
-                                <span className="flex items-center gap-1 text-gray-600">{item.icon} {item.label}</span>
-                                <span className={`font-bold ${item.score === item.max ? "text-emerald-600" : item.score === 0 ? "text-red-400" : "text-amber-500"}`}>
-                                  {item.score}/{item.max}
-                                </span>
-                              </div>
-                              <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                                <motion.div initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 0.6 }}
-                                  className={`h-full rounded-full ${item.score === item.max ? "bg-emerald-500" : item.score === 0 ? "bg-red-300" : "bg-amber-400"}`} />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* Validation chips */}
-                    {checkInStage !== "idle" && checkInStage !== "face" && (
-                      <div>
-                        <p className="text-xs text-gray-400 mb-2">Checks: {passedChecks}/{validationChecks.length} passed</p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {validationChecks.map((c) => (
-                            <span key={c.label} className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
-                              c.passed ? "bg-emerald-50 border-emerald-300 text-emerald-700" : "bg-red-50 border-red-200 text-red-500"
-                            }`}>
-                              {c.passed ? "✓" : "✗"} {c.label}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Heartbeat timer */}
-                    {sessionStatus === "temporary" && (
-                      <div className={`${heartbeatColor.bg} border ${heartbeatColor.border} rounded-xl p-4 space-y-3`}>
-                        <div className="flex items-center justify-between text-sm">
-                          <span className={`font-semibold ${heartbeatColor.text} flex items-center gap-1.5`}>
-                            <Wifi size={14} className="animate-pulse" />
-                            {wasPartiallyFlagged ? "Partial — Heartbeat Active" : "Heartbeat Active"}
-                          </span>
-                          <span className={`${heartbeatColor.sub} font-mono text-xs`}>{formatTimer(timeLeft)} left</span>
-                        </div>
-                        <div className={`h-2 ${wasPartiallyFlagged ? "bg-amber-100" : "bg-teal-100"} rounded-full overflow-hidden`}>
-                          <motion.div animate={{ width: `${(geofenceElapsed / geofenceRequired) * 100}%` }}
-                            className={`h-full ${heartbeatColor.bar} rounded-full`} />
-                        </div>
-                        <div className="flex justify-between text-[10px] text-gray-400">
-                          <span>Check-in</span>
-                          <span className={geofenceElapsed >= geofenceRequired * 0.5 ? heartbeatColor.sub : ""}>Halfway</span>
-                          <span className={geofenceElapsed >= geofenceRequired ? "text-emerald-600 font-bold" : ""}>✅ Full Present</span>
-                        </div>
-                        {entryTime && <p className={`text-xs ${heartbeatColor.time}`}>Entered at {entryTime}</p>}
-                      </div>
-                    )}
-
-                    {sessionStatus === "final" && (
-                      <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 text-center">
-                        <CheckCircle2 size={28} className="text-emerald-500 mx-auto mb-1" />
-                        <p className="font-bold text-emerald-700 text-sm">Attendance Confirmed!</p>
-                        <p className="text-xs text-emerald-500">
-                          {wasPartiallyFlagged ? "Flagged → upgraded to Full Present ✅" : "Full session completed ✅"}
-                        </p>
-                      </div>
-                    )}
-
-                    {/* ── Register Face ID button — always visible ── */}
-                    {checkInStage === "idle" && (
-                      <button
-                        onClick={() => setShowFaceRegister(true)}
-                        className="w-full py-2.5 rounded-xl border-2 border-teal-200 text-teal-700 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-teal-50 transition-all"
-                      >
-                        <Camera size={15} /> Register / Update Face ID
-                      </button>
-                    )}
-
-                    {/* ── Secure Check-in button ── */}
-                    {checkInStage === "idle" && (
-                      <button onClick={handleMarkAttendance} disabled={!activeSession}
-                        className={`w-full py-3.5 rounded-xl font-bold text-sm text-white transition-all flex items-center justify-center gap-2 ${
-                          activeSession ? "bg-teal-600 hover:bg-teal-700 shadow-md hover:shadow-lg active:scale-[0.98]" : "bg-gray-200 text-gray-400 cursor-not-allowed"
-                        }`}
-                      >
-                        <Zap size={16} />{activeSession ? "Secure Check-in" : "No Active Session"}
-                      </button>
-                    )}
-
-                    {["locating", "verifying", "scoring", "submitting"].includes(checkInStage) && (
-                      <div className="w-full py-3.5 rounded-xl bg-teal-50 border border-teal-200 text-teal-700 font-medium text-sm flex items-center justify-center gap-2">
-                        <Loader2 className="animate-spin" size={15} />{stageLabel[checkInStage]}
-                      </div>
-                    )}
-
-                    {checkInStage === "failed" && (
-                      <button onClick={handleMarkAttendance}
-                        className="w-full py-3.5 rounded-xl bg-red-500 hover:bg-red-600 text-white font-bold text-sm flex items-center justify-center gap-2">
-                        <RefreshCw size={15} /> Try Again
-                      </button>
-                    )}
-                  </div>
+                  {sessionStatus === "temporary" && (
+                    <GeofenceStatusBadge
+                      status={locationHeartbeat.status}
+                      distanceMeters={locationHeartbeat.distanceMeters}
+                      insideGeofence={locationHeartbeat.insideGeofence}
+                      pingCount={locationHeartbeat.pingCount}
+                      lastError={locationHeartbeat.lastError}
+                      outSeconds={outSeconds}
+                      thresholdSeconds={600}
+                    />
+                  )}
                 </div>
 
-                {/* ── Right panel ── */}
-                <div className="lg:col-span-3 space-y-5">
+                {/* ── RIGHT: Weekly Trend chart ── */}
+                <div className="lg:col-span-3">
                   <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
                     <h2 className="font-bold text-gray-800 flex items-center gap-2 mb-4">
                       <Activity size={16} className="text-teal-600" /> Weekly Trend
@@ -1028,110 +1004,35 @@ const StudentDashboard = () => {
                       </AreaChart>
                     </ResponsiveContainer>
                   </div>
-
-                  <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
-                    <h2 className="font-bold text-gray-800 flex items-center gap-2 mb-4">
-                      <BookOpen size={16} className="text-indigo-600" /> Subject-wise Attendance
-                    </h2>
-                    <div className="space-y-3">
-                      {subjectSummary.length === 0 ? (
-                        <p className="text-sm text-gray-400 text-center py-4">No records yet.</p>
-                      ) : subjectSummary.map((row) => (
-                        <div key={row.subject} className="space-y-1.5">
-                          <div className="flex justify-between text-sm">
-                            <span className="text-gray-600 font-medium flex items-center gap-1.5">
-                              <BookOpen size={12} className="text-indigo-400" /> {row.subject}
-                            </span>
-                            <span className="flex items-center gap-2">
-                              <span className="text-xs text-gray-400">{row.presentCount}/{row.totalSessions}</span>
-                              <span className={`font-bold text-sm ${row.percentage < 75 ? "text-red-500" : "text-emerald-600"}`}>
-                                {row.percentage.toFixed(1)}%
-                              </span>
-                            </span>
-                          </div>
-                          <div className="h-2 bg-gray-100 rounded-full overflow-hidden">
-                            <motion.div initial={{ width: 0 }} animate={{ width: `${Math.min(row.percentage, 100)}%` }}
-                              transition={{ duration: 0.8 }}
-                              className={`h-full rounded-full ${row.percentage < 75 ? "bg-red-400" : "bg-teal-500"}`} />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
                 </div>
               </div>
 
-              {/* Attendance history */}
-              <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
-                <div className="flex items-center justify-between mb-5">
-                  <h2 className="font-bold text-gray-800 flex items-center gap-2">
-                    <Calendar size={16} className="text-teal-600" /> Attendance History
-                  </h2>
-                  <button onClick={exportAttendanceCSV}
-                    className="flex items-center gap-1.5 text-xs font-semibold text-gray-500 hover:text-teal-700 border border-gray-200 hover:border-teal-300 px-3 py-1.5 rounded-lg transition-all">
-                    <Download size={13} /> Export CSV
-                  </button>
-                </div>
-                {attendanceHistory.length === 0 ? (
-                  <div className="text-center py-12 text-gray-400">
-                    <Calendar size={36} className="mx-auto mb-3 opacity-20" />
-                    <p className="text-sm">No attendance records yet.</p>
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {attendanceHistory.map((a, idx) => {
-                      const status    = a.finalStatus || a.status;
-                      const isPresent = status === "PRESENT";
-                      const isFlagged = status === "FLAGGED";
-                      const isPartial = status === "TEMP_PRESENT";
-                      return (
-                        <motion.div key={a.id} initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }}
-                          transition={{ delay: idx * 0.03 }}
-                          className={`flex items-center justify-between rounded-xl px-4 py-3 border transition-colors ${
-                            isFlagged  ? "bg-amber-50 border-amber-200"
-                            : isPartial ? "bg-blue-50 border-blue-100"
-                            : isPresent ? "bg-gray-50 border-gray-100"
-                            : "bg-red-50/40 border-red-100"
-                          }`}
-                        >
-                          <div className="flex items-center gap-3">
-                            <div className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm ${
-                              isPresent  ? "bg-emerald-100 text-emerald-600"
-                              : isFlagged ? "bg-amber-100 text-amber-500"
-                              : isPartial ? "bg-blue-100 text-blue-500"
-                              : "bg-red-100 text-red-500"
-                            }`}>
-                              {isPresent ? <CheckCircle2 size={15} /> : isFlagged ? <AlertTriangle size={15} /> : isPartial ? <Clock size={15} /> : "✗"}
-                            </div>
-                            <div>
-                              <p className="text-sm font-semibold text-gray-800">{a.subject || "General"}</p>
-                              <p className="text-xs text-gray-400">
-                                {a.date}{a.classroom ? ` · ${a.classroom}` : ""}{(a.sessionDuration ?? 0) > 0 ? ` · ${a.sessionDuration}m` : ""}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-3">
-                            {(a.trustScore ?? 0) > 0 && <span className="text-xs text-gray-400 font-mono">{a.trustScore}%</span>}
-                            {statusBadge(status)}
-                          </div>
-                        </motion.div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              <StudentAttendanceView
+                attendanceHistory={attendanceHistory}
+                subjectSummary={subjectSummary}
+                studentName={studentName}
+                studentBatch={studentBatch}
+                onExportCSV={exportAttendanceCSV}
+              />
+
             </motion.div>
           )}
 
           {/* ════ MESSAGES TAB ════ */}
           {activeTab === "messages" && (
-            <motion.div key="messages" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
-              className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-4">
+            <motion.div key="messages"
+              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+              className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6 space-y-4"
+            >
               <div className="flex items-center justify-between">
                 <h2 className="font-bold text-gray-800 flex items-center gap-2">
                   <MessageSquare size={17} className="text-teal-600" /> Messages from Teacher
                 </h2>
-                {unreadCount > 0 && <span className="text-xs font-semibold px-2.5 py-1 bg-red-100 text-red-600 rounded-full">{unreadCount} unread</span>}
+                {unreadCount > 0 && (
+                  <span className="text-xs font-semibold px-2.5 py-1 bg-red-100 text-red-600 rounded-full">
+                    {unreadCount} unread
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2.5 text-xs text-amber-700">
                 <Bell size={12} /> Read-only inbox — contact your teacher directly to reply.
@@ -1144,9 +1045,14 @@ const StudentDashboard = () => {
               ) : (
                 <div className="space-y-3">
                   {messages.map((m, i) => (
-                    <motion.div key={m.id} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.05 }}
+                    <motion.div key={m.id}
+                      initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
+                      transition={{ delay: i * 0.05 }}
                       onClick={() => !m.read && handleMarkMessageRead(m.id)}
-                      className={`rounded-xl border p-4 cursor-pointer transition-all ${m.read ? "bg-gray-50 border-gray-200" : "bg-teal-50 border-teal-200 shadow-sm"}`}>
+                      className={`rounded-xl border p-4 cursor-pointer transition-all ${
+                        m.read ? "bg-gray-50 border-gray-200" : "bg-teal-50 border-teal-200 shadow-sm"
+                      }`}
+                    >
                       <div className="flex items-start justify-between gap-3 mb-2">
                         <div className="flex items-center gap-2.5">
                           <div className="w-9 h-9 rounded-full bg-teal-600 text-white text-sm font-bold flex items-center justify-center flex-shrink-0">
@@ -1158,12 +1064,16 @@ const StudentDashboard = () => {
                           </div>
                         </div>
                         <div className="flex items-center gap-2 flex-shrink-0">
-                          <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${m.broadcast ? "bg-teal-100 text-teal-700" : "bg-blue-100 text-blue-700"}`}>
+                          <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                            m.broadcast ? "bg-teal-100 text-teal-700" : "bg-blue-100 text-blue-700"
+                          }`}>
                             {m.broadcast ? "📢 Class" : "👤 Personal"}
                           </span>
                           {!m.read && <span className="w-2 h-2 rounded-full bg-red-500 flex-shrink-0" />}
                           <span className="text-xs text-gray-400">
-                            {m.timestamp ? new Date(m.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
+                            {m.timestamp
+                              ? new Date(m.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                              : ""}
                           </span>
                         </div>
                       </div>
@@ -1178,7 +1088,10 @@ const StudentDashboard = () => {
 
           {/* ════ QR TAB ════ */}
           {activeTab === "qr" && (
-            <motion.div key="qr" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }} className="space-y-4">
+            <motion.div key="qr"
+              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+              className="space-y-4"
+            >
               <div className="flex items-center justify-between">
                 <div>
                   <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2">
@@ -1197,10 +1110,27 @@ const StudentDashboard = () => {
                   <AlertTriangle size={15} /> No active session. Your teacher must start one first.
                 </div>
               )}
-              <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6"><StudentQrScanner /></div>
+              <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6">
+                <StudentQrScanner />
+              </div>
               <div className="flex items-center gap-2 bg-teal-50 border border-teal-200 rounded-xl px-4 py-3 text-xs text-teal-700">
                 <CheckCircle2 size={14} /> After a successful scan, attendance is submitted automatically.
               </div>
+            </motion.div>
+          )}
+
+          {/* ════ PROFILE TAB ════ */}
+          {activeTab === "profile" && (
+            <motion.div key="profile"
+              initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -8 }}
+              className="bg-white rounded-2xl shadow-sm border border-gray-100 p-6"
+            >
+              <StudentProfilePanel
+                onPasswordChanged={() => {
+                  setPasswordChanged(true);
+                  localStorage.setItem("passwordChanged", "true");
+                }}
+              />
             </motion.div>
           )}
 
@@ -1209,7 +1139,6 @@ const StudentDashboard = () => {
 
       {/* ── AI Chat Widget ── */}
       <AIChatWidget context={chatContext} role="student" userName={studentName} />
-
     </div>
   );
 };

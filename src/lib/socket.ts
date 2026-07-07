@@ -1,5 +1,4 @@
 import { Client } from "@stomp/stompjs";
-import SockJS from "sockjs-client";
 import { getApiBase } from "./api";
 
 const WS_URL = `${getApiBase()}/ws`;
@@ -7,7 +6,7 @@ const WS_URL = `${getApiBase()}/ws`;
 console.log("[WS] Connecting to:", WS_URL); // ← debug line
 
 const stompClient = new Client({
-  webSocketFactory: () => new SockJS(WS_URL),
+  brokerURL: WS_URL.replace(/^http/, "ws") + "/websocket",
   reconnectDelay: 5000,
 
   onConnect: () => {
@@ -37,3 +36,5 @@ export const disconnectSocket = () => {
 };
 
 export default stompClient;
+
+

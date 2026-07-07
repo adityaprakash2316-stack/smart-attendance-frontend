@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 import { AuthProvider } from "@/hooks/use-auth";
 import ProtectedRoute from "@/components/ProtectedRoute";
+import ProtectedDashboard from "@/components/ProtectedDashboard";
 
 import Index from "@/pages/Index";
 import LoginPage from "@/pages/LoginPage";
@@ -29,33 +30,43 @@ export default function App() {
           {/* Student Routes */}
           <Route path="/student" element={
             <ProtectedRoute allowedRoles={["student"]}>
-              <StudentDashboard />
+              <ProtectedDashboard role="student">
+                <StudentDashboard />
+              </ProtectedDashboard>
             </ProtectedRoute>
           } />
 
           {/* Teacher Routes */}
           <Route path="/teacher" element={
             <ProtectedRoute allowedRoles={["teacher"]}>
-              <TeacherDashboard />
+              <ProtectedDashboard role="teacher">
+                <TeacherDashboard />
+              </ProtectedDashboard>
             </ProtectedRoute>
           } />
 
           <Route path="/teacher/analytics" element={
             <ProtectedRoute allowedRoles={["teacher"]}>
-              <AnalyticsDashboard />
+              <ProtectedDashboard role="teacher">
+                <AnalyticsDashboard />
+              </ProtectedDashboard>
             </ProtectedRoute>
           } />
 
           <Route path="/teacher/timetable" element={
             <ProtectedRoute allowedRoles={["teacher"]}>
-              <TimetablePage />
+              <ProtectedDashboard role="teacher">
+                <TimetablePage />
+              </ProtectedDashboard>
             </ProtectedRoute>
           } />
 
           {/* Admin Routes - STRICT: Only Admin */}
           <Route path="/admin" element={
             <ProtectedRoute allowedRoles={["admin"]}>
-              <AdminDashboard />
+              <ProtectedDashboard role="admin">
+                <AdminDashboard />
+              </ProtectedDashboard>
             </ProtectedRoute>
           } />
 

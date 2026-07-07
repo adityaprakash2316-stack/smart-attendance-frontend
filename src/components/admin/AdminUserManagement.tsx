@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { getAllStudents, getAllTeachers, getAttendanceByStudent, sendMessage } from "@/lib/api";
+import { getAllStudents, getAllTeachers, getAttendanceByStudent, sendMessage,apiFetch } from "@/lib/api";
 import { toast } from "sonner";
 import stompClient from "@/lib/socket";
 
@@ -197,6 +197,28 @@ export default function AdminUserManagement() {
   };
   const handleBulkActivate   = () => { toast.success(`Activated ${selectedIds.size} user(s)`);   setSelectedIds(new Set()); };
   const handleBulkDeactivate = () => { toast.info(`Deactivated ${selectedIds.size} user(s)`);    setSelectedIds(new Set()); };
+
+  const handleResetPassword = async (
+  id: number,
+  type: "student" | "teacher"
+  ) => {
+      try {
+      const endpoint =
+      type === "student"
+        ? `/students/${id}/reset-password`
+        : `/teachers/${id}/reset-password`;
+
+      await apiFetch(endpoint, {
+      method: "POST",
+       });
+
+      toast.success(
+      `${type === "student" ? "Student" : "Teacher"} password reset successfully`
+       );
+      } catch {
+      toast.error("Failed to reset password");
+    }
+  };
 
   // ── Bulk message ────────────────────────────────────────────────────────────
   const handleSendBulkMessage = async () => {
@@ -504,6 +526,15 @@ export default function AdminUserManagement() {
                         </Badge>
                       )}
                       <button
+                        onClick={e => {
+                          e.stopPropagation();
+                          handleResetPassword(s.id, "student");
+                        }}
+                        className="px-2 py-1 text-xs bg-orange-500 text-white rounded hover:bg-orange-600"
+                      >
+                        Reset Password
+                      </button>
+                      <button
                         onClick={e => { e.stopPropagation(); openDetail(s); }}
                         className="p-1.5 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg transition-colors"
                       >
@@ -549,6 +580,15 @@ export default function AdminUserManagement() {
                           {t.status}
                         </Badge>
                       )}
+                      <button
+                        onClick={e => {
+                          e.stopPropagation();
+                          handleResetPassword(t.id, "teacher");
+                        }}
+                        className="px-2 py-1 text-xs bg-orange-500 text-white rounded hover:bg-orange-600"
+                      >
+                        Reset Password
+                      </button>
                       <button
                         onClick={e => { e.stopPropagation(); openDetail(t); }}
                         className="p-1.5 hover:bg-gray-100 dark:hover:bg-gray-800 rounded-lg transition-colors"

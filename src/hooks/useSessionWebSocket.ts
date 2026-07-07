@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { Client, IMessage } from "@stomp/stompjs";
-import SockJS from "sockjs-client";
+import { getApiBase } from "@/lib/api";
 
 export type SessionEventType = "SESSION_STARTED" | "SESSION_ENDED" | "ATTENDANCE_UPDATED";
 
@@ -22,7 +22,7 @@ interface UseSessionWebSocketReturn {
   error: string | null;
 }
 
-const WS_URL = import.meta.env.VITE_WS_URL ?? "http://localhost:8081/ws";
+const WS_URL = import.meta.env.VITE_WS_URL ?? `${getApiBase()}/ws`;
 
 export function useSessionWebSocket(batch: string | null | undefined): UseSessionWebSocketReturn {
   const clientRef   = useRef<Client | null>(null);
@@ -46,7 +46,7 @@ export function useSessionWebSocket(batch: string | null | undefined): UseSessio
     }
 
     const client = new Client({
-      webSocketFactory: () => new SockJS(WS_URL),
+      brokerURL: WS_URL.replace(/^http/, "ws") + "/websocket",
       reconnectDelay:    3000,
       heartbeatIncoming: 4000,
       heartbeatOutgoing: 4000,
@@ -118,3 +118,5 @@ export function useSessionWebSocket(batch: string | null | undefined): UseSessio
 
   return { notification, connected, clearNotification, error };
 }
+
+

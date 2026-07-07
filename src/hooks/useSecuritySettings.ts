@@ -3,6 +3,7 @@ import { apiFetch } from "../lib/api";
 
 export interface SecuritySettings {
   id: number;
+  minTrustScore: number;                    // ← NEW
   totalWifiPeersNeeded: number;
   meshPeerCountNeeded: number;
   totalHearTimeNeeded: number;
@@ -25,6 +26,7 @@ export function useSecuritySettings() {
       // Temporary mock data until backend is ready
       const mockData: SecuritySettings = {
         id: 1,
+        minTrustScore: 60,                    // ← NEW
         totalWifiPeersNeeded: 3,
         meshPeerCountNeeded: 2,
         totalHearTimeNeeded: 10,
@@ -56,7 +58,11 @@ export function useSecuritySettings() {
       setTimeout(() => setSuccess(false), 3000);
       
       // Update local state
-      setSettings(prev => prev ? { ...prev, ...values, updatedAt: new Date().toISOString() } : null);
+      setSettings(prev => prev ? { 
+        ...prev, 
+        ...values, 
+        updatedAt: new Date().toISOString() 
+      } : null);
     } catch (err) {
       console.error(err);
       setError("Failed to save settings. Please try again.");

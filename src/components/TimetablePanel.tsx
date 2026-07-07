@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { getApiBase } from "@/lib/api";
+import { apiFetch, getApiBase } from "@/lib/api";
 import { toast } from "sonner";
 
 interface TimetableSlot {
@@ -36,10 +36,8 @@ const DAY_LABELS: Record<string, string> = {
   THU: "Thursday", FRI: "Friday", SAT: "Saturday",
 };
 
-// Maps JS getDay() (0=Sun…6=Sat) to our day codes.
-// Falls back to "MON" for Sunday so the UI never crashes.
 const JS_DAY_TO_CODE: Record<number, string> = {
-  0: "MON", // Sunday → default to Monday (no classes defined for Sun)
+  0: "MON",
   1: "MON",
   2: "TUE",
   3: "WED",
@@ -57,16 +55,11 @@ export default function TimetablePanel({
   const [slots, setSlots]           = useState<TimetableSlot[]>([]);
   const [todaySlots, setTodaySlots] = useState<TimetableSlot[]>([]);
   const [loading, setLoading]       = useState(true);
-  // Default activeDay is always a valid key in DAYS
   const [activeDay, setActiveDay]   = useState<string>(TODAY);
   const [showAdd, setShowAdd]       = useState(false);
   const [startingId, setStartingId] = useState<number | null>(null);
   const [importing, setImporting]   = useState(false);
   const fileRef                     = useRef<HTMLInputElement>(null);
-
-  const authHeaders: Record<string, string> = token
-    ? { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
-    : { "Content-Type": "application/json" };
 
   const [form, setForm] = useState({
     subject: "", classroom: "", batch: batch || "",
@@ -81,15 +74,14 @@ export default function TimetablePanel({
     return acc;
   }, {});
 
+  // ✅ All fetches use apiFetch — includes ngrok-skip-browser-warning + Authorization
   const fetchSlots = async () => {
     setLoading(true);
     try {
-      const url = readOnly && batch
-        ? `${getApiBase()}/timetable/batch/${encodeURIComponent(batch)}`
-        : `${getApiBase()}/timetable/teacher/${teacherId}`;
-      const res = await fetch(url, { headers: authHeaders });
-      if (!res.ok) throw new Error("Failed to fetch timetable");
-      const data = await res.json();
+      const path = readOnly && batch
+        ? `/timetable/batch/${encodeURIComponent(batch)}`
+        : `/timetable/teacher/${teacherId}`;
+      const data = await apiFetch(path);
       const all: TimetableSlot[] = Array.isArray(data) ? data : [];
       setSlots(all);
       setTodaySlots(all.filter(s => (s.dayOfWeek ?? "").toUpperCase() === TODAY));
@@ -114,15 +106,16 @@ export default function TimetablePanel({
       return;
     }
     try {
-      const res = await fetch(`${getApiBase()}/timetable`, {
+      await apiFetch("/timetable", {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({ ...form, teacherId }),
       });
-      if (!res.ok) throw new Error("Failed to add slot");
       toast.success("Slot added");
       setShowAdd(false);
-      setForm({ subject: "", classroom: "", batch: batch || "", semester: "", dayOfWeek: "MON", startTime: "09:00", endTime: "10:00" });
+      setForm({
+        subject: "", classroom: "", batch: batch || "",
+        semester: "", dayOfWeek: "MON", startTime: "09:00", endTime: "10:00",
+      });
       fetchSlots();
     } catch {
       toast.error("Failed to add slot");
@@ -132,7 +125,7 @@ export default function TimetablePanel({
   // ── Delete slot ──────────────────────────────────────────────────────────
   const handleDelete = async (id: number) => {
     try {
-      await fetch(`${getApiBase()}/timetable/${id}`, { method: "DELETE", headers: authHeaders });
+      await apiFetch(`/timetable/${id}`, { method: "DELETE" });
       toast.success("Slot deleted");
       fetchSlots();
     } catch {
@@ -140,7 +133,9 @@ export default function TimetablePanel({
     }
   };
 
-  // ── Import CSV ───────────────────────────────────────────────────────────
+  // ── Import CSV — must use raw fetch (multipart/form-data, no JSON header) ─
+  // apiFetch sets Content-Type: application/json which breaks file uploads,
+  // so we use raw fetch here but manually add the ngrok header.
   const handleImportCSV = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -151,7 +146,10 @@ export default function TimetablePanel({
       formData.append("teacherId", teacherId);
       const res = await fetch(`${getApiBase()}/timetable/upload`, {
         method: "POST",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          "ngrok-skip-browser-warning": "true",   // ✅ required for ngrok
+        },
         body: formData,
       });
       if (!res.ok) throw new Error("Upload failed");
@@ -170,13 +168,10 @@ export default function TimetablePanel({
   const handleStartSession = async (slot: TimetableSlot) => {
     setStartingId(slot.id);
     try {
-      const res = await fetch(`${getApiBase()}/timetable/${slot.id}/start-session`, {
+      const data = await apiFetch(`/timetable/${slot.id}/start-session`, {
         method: "POST",
-        headers: authHeaders,
         body: JSON.stringify({ radiusMeters: 100 }),
       });
-      if (!res.ok) throw new Error("Failed to start session");
-      const data = await res.json();
       toast.success(`Session started — ${slot.subject}`);
       onSessionStarted?.(data.session ?? data);
     } catch {

@@ -1,14 +1,34 @@
 // src/lib/api.ts
 
-const LAN_IP = import.meta.env.VITE_API_IP || "localhost";
-const PORT   = import.meta.env.VITE_API_PORT || "8081";
+const LAN_IP = import.meta.env.VITE_API_IP   || "localhost";
+const PORT   = import.meta.env.VITE_API_PORT  || "8081";
+
+// Your PC's WiFi IP — update this if your IP changes
+// Current IP: 10.27.198.126 (from ipconfig)
+const PC_LOCAL_IP = "10.27.198.126";
 
 function resolveApiBase(): string {
+  // 1. Full base override from env (production deploy)
   const envBase = import.meta.env.VITE_API_BASE;
   if (envBase) return envBase;
-  const hostname = window.location.hostname;
-  const isLocal  = hostname === "localhost" || hostname === "127.0.0.1";
+
+  // 2. Running as Capacitor native Android app
+  if (
+    typeof window !== "undefined" &&
+    (window as any).Capacitor?.isNativePlatform?.()
+  ) {
+    return `http://${PC_LOCAL_IP}:${PORT}`;
+  }
+
+  // 3. Browser — use hostname-based resolution (works for dev + LAN access)
+  const hostname = typeof window !== "undefined"
+    ? window.location.hostname
+    : "localhost";
+
+  const isLocal = hostname === "localhost" || hostname === "127.0.0.1";
   if (!isLocal) return `http://${hostname}:${PORT}`;
+
+  // 4. Local dev — use VITE_API_IP if set, otherwise localhost
   return `http://${LAN_IP}:${PORT}`;
 }
 
@@ -19,13 +39,27 @@ function getToken() {
   return localStorage.getItem("token");
 }
 
-async function apiFetch(path: string, options: RequestInit = {}) {
+// ── Shared headers helper ─────────────────────────────────────────────────────
+// Single place for headers that every fetch (including raw fetch calls like
+// exportAttendanceExcel and uploadTimetableCSV) must send.
+// Previously only apiFetch included ngrok-skip-browser-warning, so any raw
+// fetch call hit ngrok's interstitial page and got back HTML instead of the
+// real response — causing CORS errors and "Export failed".
+function getCommonHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = getToken();
+  return {
+    "ngrok-skip-browser-warning": "true",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...extra,
+  };
+}
+
+async function apiFetch(path: string, options: RequestInit = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...getCommonHeaders(),
       ...(options.headers || {}),
     },
   });
@@ -59,7 +93,6 @@ export async function loginStudent(data: { email: string; password: string }) {
   return res;
 }
 
-// ✅ Now hits /admin/login — completely separate from teacher login
 export async function loginAdmin(data: { email: string; password: string }) {
   const res = await apiFetch("/admin/login", { method: "POST", body: JSON.stringify(data) });
   if (res?.token)            localStorage.setItem("token", res.token);
@@ -69,7 +102,6 @@ export async function loginAdmin(data: { email: string; password: string }) {
   return res;
 }
 
-// ✅ New: register admin via /admin/register
 export async function registerAdmin(data: {
   name: string;
   email: string;
@@ -190,10 +222,12 @@ export async function fetchAttendanceAnalytics() {
   return apiFetch("/attendance/analytics");
 }
 
+// FIX: raw fetch now sends ngrok-skip-browser-warning + Authorization via
+// getCommonHeaders(). Previously this call hit ngrok's interstitial HTML page
+// (which returned 200 but was not a blob), causing "Export failed" every time.
 export async function exportAttendanceExcel() {
-  const token = getToken();
   const res = await fetch(`${API_BASE}/attendance/export/excel`, {
-    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    headers: getCommonHeaders(),
   });
   if (!res.ok) throw new Error("Export failed");
   return res.blob();
@@ -221,13 +255,14 @@ export async function insertTimetableEntries(entries: unknown[]) {
   return apiFetch("/timetable/bulk", { method: "POST", body: JSON.stringify(entries) });
 }
 
+// FIX: raw fetch now sends ngrok-skip-browser-warning + Authorization via
+// getCommonHeaders(). Previously this upload also hit ngrok's interstitial.
 export async function uploadTimetableCSV(file: File) {
-  const token = getToken();
   const formData = new FormData();
   formData.append("file", file);
   const res = await fetch(`${API_BASE}/timetable/upload`, {
     method: "POST",
-    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    headers: getCommonHeaders(), // note: do NOT set Content-Type here — browser sets multipart boundary automatically
     body: formData,
   });
   if (!res.ok) throw new Error("Upload failed");
