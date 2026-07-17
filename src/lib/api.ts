@@ -399,3 +399,28 @@ export async function getNetworkLogs() {
 export async function getPublicConfig() {
   return apiFetch("/config/public");
 }
+// ── AI FRAUD INVESTIGATION AGENT ────────────────────────────────────────────
+// Aggregates trust-signal breakdown, behavioral history, mesh/WiFi peer
+// correlation with other students in the session, and audit trail into one
+// evidence bundle, then asks Groq for a grounded verdict on a flagged
+// check-in (see FraudInvestigationService.java on the backend).
+
+export async function investigateFraud(attendanceId: number) {
+  return apiFetch(`/api/ai/fraud/investigate/${attendanceId}`, { method: "POST" });
+}
+
+export async function getFraudInvestigation(attendanceId: number) {
+  try {
+    return await apiFetch(`/api/ai/fraud/investigation/${attendanceId}`);
+  } catch {
+    return null; // no investigation on file yet — not an error state for the UI
+  }
+}
+
+export async function getAllFraudInvestigations() {
+  try {
+    return await apiFetch(`/api/ai/fraud/investigations`);
+  } catch {
+    return [];
+  }
+}
